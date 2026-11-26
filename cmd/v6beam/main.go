@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -94,42 +96,32 @@ func runServe(args []string) {
 	if *stealth {
 		stealthPSK = psk
 	}
-	listenAddrs := []string{*listen}
-	if *portHop {
-		curP, prevP := transport.DeriveHopPorts(psk, *hopBase, *hopSpan, *hopInterval, time.Now())
-		a1, err1 := transport.ReplaceHostPort(*listen, curP)
-		a2, err2 := transport.ReplaceHostPort(*listen, prevP)
-		if err1 != nil || err2 != nil {
-			log.Fatalf("port-hop listen addr error: %v %v", err1, err2)
-		}
-		listenAddrs = []string{a1}
-		if a2 != a1 {
-			listenAddrs = append(listenAddrs, a2)
-		}
-	}
 
 	srv := transfer.NewServer(*root, psk, *allowPush)
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	errCh := make(chan error, len(listenAddrs)*2)
-	for _, laddr := range listenAddrs {
-		addrCopy := laddr
-		if *mode == transport.ModeQUIC || *mode == transport.ModeBoth {
-			log.Printf("listening on udp6 %s (QUIC + mTLS 1.3, stealth=%v)", addrCopy, *stealth)
-			go func() {
-				errCh <- transport.ServeQUICWithOptions(ctx, addrCopy, tlsConf.Clone(), stealthPSK, srv.HandleStream)
-			}()
-		}
-		if *mode == transport.ModeTCPTLS || *mode == transport.ModeBoth {
-			log.Printf("listening on tcp6 %s (Multi-stream TCP-TLS 1.3)", addrCopy)
-			go func() {
-				errCh <- transport.ServeTCPTLS(ctx, addrCopy, tlsConf.Clone(), srv.HandleStream)
-			}()
-		}
-	}
 	if *mode != transport.ModeQUIC && *mode != transport.ModeTCPTLS && *mode != transport.ModeBoth {
 		log.Fatalf("invalid --transport %q", *mode)
+	}
+
+	if *portHop {
+		servePortHopLoop(ctx, *listen, *mode, tlsConf, stealthPSK, psk, *hopBase, *hopSpan, *hopInterval, srv)
+		return
+	}
+
+	errCh := make(chan error, 2)
+	if *mode == transport.ModeQUIC || *mode == transport.ModeBoth {
+		log.Printf("listening on udp6 %s (QUIC + mTLS 1.3, stealth=%v)", *listen, *stealth)
+		go func() {
+			errCh <- transport.ServeQUICWithOptions(ctx, *listen, tlsConf.Clone(), stealthPSK, srv.HandleStream)
+		}()
+	}
+	if *mode == transport.ModeTCPTLS || *mode == transport.ModeBoth {
+		log.Printf("listening on tcp6 %s (Multi-stream TCP-TLS 1.3)", *listen)
+		go func() {
+			errCh <- transport.ServeTCPTLS(ctx, *listen, tlsConf.Clone(), srv.HandleStream)
+		}()
 	}
 
 	select {
@@ -138,6 +130,80 @@ func runServe(args []string) {
 	case err := <-errCh:
 		if err != nil {
 			log.Fatalf("server error: %v", err)
+		}
+	}
+}
+
+// servePortHopLoop dynamically rotates IPv6 listeners across (current, previous)
+// deterministic time-slot ports so long-running daemons never stall on window boundaries.
+func servePortHopLoop(
+	ctx context.Context,
+	baseListen, mode string,
+	tlsConf *tls.Config,
+	stealthPSK, psk []byte,
+	hopBase, hopSpan, hopInterval int,
+	srv *transfer.Server,
+) {
+	type activeListener struct {
+		cancel context.CancelFunc
+	}
+	var (
+		mu     sync.Mutex
+		active = make(map[int]*activeListener)
+	)
+	reconcile := func() {
+		curP, prevP := transport.DeriveHopPorts(psk, hopBase, hopSpan, hopInterval, time.Now())
+		want := map[int]bool{curP: true, prevP: true}
+
+		mu.Lock()
+		defer mu.Unlock()
+		for p, al := range active {
+			if !want[p] {
+				log.Printf("port-hop retiring port %d", p)
+				al.cancel()
+				delete(active, p)
+			}
+		}
+		for p := range want {
+			if _, exists := active[p]; exists {
+				continue
+			}
+			laddr, err := transport.ReplaceHostPort(baseListen, p)
+			if err != nil {
+				log.Printf("port-hop addr error for %d: %v", p, err)
+				continue
+			}
+			lctx, lcancel := context.WithCancel(ctx)
+			active[p] = &activeListener{cancel: lcancel}
+			if mode == transport.ModeQUIC || mode == transport.ModeBoth {
+				log.Printf("port-hop listening on udp6 %s (QUIC + mTLS 1.3, stealth=%v)", laddr, len(stealthPSK) > 0)
+				go func(a string) {
+					if err := transport.ServeQUICWithOptions(lctx, a, tlsConf.Clone(), stealthPSK, srv.HandleStream); err != nil && lctx.Err() == nil {
+						log.Printf("quic listener %s stopped: %v", a, err)
+					}
+				}(laddr)
+			}
+			if mode == transport.ModeTCPTLS || mode == transport.ModeBoth {
+				log.Printf("port-hop listening on tcp6 %s (Multi-stream TCP-TLS 1.3)", laddr)
+				go func(a string) {
+					if err := transport.ServeTCPTLS(lctx, a, tlsConf.Clone(), srv.HandleStream); err != nil && lctx.Err() == nil {
+						log.Printf("tcp-tls listener %s stopped: %v", a, err)
+					}
+				}(laddr)
+			}
+		}
+	}
+
+	reconcile()
+	tick := time.NewTicker(10 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			log.Printf("port-hop server shutting down")
+			return
+		case <-tick.C:
+			reconcile()
 		}
 	}
 }
@@ -180,46 +246,64 @@ func runPull(args []string) {
 		log.Fatalf("load psk: %v", err)
 	}
 
-	targetAddr := *addr
+	candidateAddrs := []string{*addr}
 	if *portHop {
-		curP, _ := transport.DeriveHopPorts(psk, *hopBase, *hopSpan, *hopInterval, time.Now())
-		a, err := transport.ReplaceHostPort(*addr, curP)
-		if err != nil {
-			log.Fatalf("port-hop addr error: %v", err)
+		curP, prevP := transport.DeriveHopPorts(psk, *hopBase, *hopSpan, *hopInterval, time.Now())
+		a1, err1 := transport.ReplaceHostPort(*addr, curP)
+		a2, err2 := transport.ReplaceHostPort(*addr, prevP)
+		if err1 != nil || err2 != nil {
+			log.Fatalf("port-hop addr error: %v %v", err1, err2)
 		}
-		targetAddr = a
+		candidateAddrs = []string{a1}
+		if a2 != a1 {
+			candidateAddrs = append(candidateAddrs, a2)
+		}
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	if *stealth && *mode == transport.ModeQUIC {
-		if err := transport.SendSPAKnock(targetAddr, psk, 2); err != nil {
-			log.Fatalf("spa knock %s: %v", targetAddr, err)
+	var (
+		stats    *transfer.TransferStats
+		lastErr  error
+		usedAddr string
+	)
+	for _, targetAddr := range candidateAddrs {
+		if *stealth && *mode == transport.ModeQUIC {
+			if err := transport.SendSPAKnock(targetAddr, psk, 2); err != nil {
+				lastErr = fmt.Errorf("spa knock %s: %w", targetAddr, err)
+				continue
+			}
 		}
+		sess, err := transport.Dial(ctx, *mode, targetAddr, tlsConf)
+		if err != nil {
+			lastErr = fmt.Errorf("dial %s (%s): %w", targetAddr, *mode, err)
+			continue
+		}
+		st, err := transfer.Pull(ctx, transfer.PullOptions{
+			Transport:  *mode,
+			Addr:       targetAddr,
+			RemotePath: *remote,
+			OutPath:    *out,
+			Streams:    *streams,
+			ChunkSize:  *chunkSize,
+			ZstdLevel:  *zstdLevel,
+			EnableZstd: !*noZstd,
+			PSK:        psk,
+			Session:    sess,
+		})
+		_ = sess.Close()
+		if err == nil {
+			stats = st
+			usedAddr = targetAddr
+			break
+		}
+		lastErr = err
 	}
-
-	sess, err := transport.Dial(ctx, *mode, targetAddr, tlsConf)
-	if err != nil {
-		log.Fatalf("dial %s (%s): %v", targetAddr, *mode, err)
+	if stats == nil {
+		log.Fatalf("pull failed: %v", lastErr)
 	}
-	defer sess.Close()
-
-	stats, err := transfer.Pull(ctx, transfer.PullOptions{
-		Transport:  *mode,
-		Addr:       targetAddr,
-		RemotePath: *remote,
-		OutPath:    *out,
-		Streams:    *streams,
-		ChunkSize:  *chunkSize,
-		ZstdLevel:  *zstdLevel,
-		EnableZstd: !*noZstd,
-		PSK:        psk,
-		Session:    sess,
-	})
-	if err != nil {
-		log.Fatalf("pull failed: %v", err)
-	}
+	_ = usedAddr
 
 	if *jsonOut {
 		b, _ := json.MarshalIndent(stats, "", "  ")
