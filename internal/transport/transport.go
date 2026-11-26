@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,6 +17,8 @@ const (
 	ModeQUIC   = "quic"
 	ModeTCPTLS = "tcp-tls"
 	ModeBoth   = "both"
+
+	defaultPoolMaxIdle = 45 * time.Second
 )
 
 // ClientSession represents a client transport session capable of opening parallel streams.
@@ -24,12 +27,18 @@ type ClientSession interface {
 	Close() error
 }
 
+type pooledEntry struct {
+	st       io.ReadWriteCloser
+	lastUsed time.Time
+}
+
 // PooledSession wraps any ClientSession to reuse already-established warm streams
 // across multiple sequential or batched file transfers (eliminates repeated TLS handshakes
 // and BBR slow-start across multi-file syncs).
 type PooledSession struct {
-	inner ClientSession
-	pool  chan io.ReadWriteCloser
+	inner   ClientSession
+	pool    chan pooledEntry
+	maxIdle time.Duration
 }
 
 func NewPooledSession(inner ClientSession, capacity int) *PooledSession {
@@ -37,28 +46,58 @@ func NewPooledSession(inner ClientSession, capacity int) *PooledSession {
 		capacity = 16
 	}
 	return &PooledSession{
-		inner: inner,
-		pool:  make(chan io.ReadWriteCloser, capacity),
+		inner:   inner,
+		pool:    make(chan pooledEntry, capacity),
+		maxIdle: defaultPoolMaxIdle,
+	}
+}
+
+// IsPooled reports whether s is backed by a PooledSession.
+func IsPooled(s ClientSession) bool {
+	_, ok := s.(*PooledSession)
+	return ok
+}
+
+// PutWarm places an already-established clean stream into the warm pool.
+func (p *PooledSession) PutWarm(st io.ReadWriteCloser) {
+	if st == nil {
+		return
+	}
+	select {
+	case p.pool <- pooledEntry{st: st, lastUsed: time.Now()}:
+	default:
+		_ = st.Close()
 	}
 }
 
 func (p *PooledSession) OpenStream(ctx context.Context) (io.ReadWriteCloser, error) {
-	select {
-	case st := <-p.pool:
-		return &pooledStream{ReadWriteCloser: st, parent: p}, nil
-	default:
+	now := time.Now()
+	for {
+		select {
+		case entry := <-p.pool:
+			if p.maxIdle > 0 && now.Sub(entry.lastUsed) > p.maxIdle {
+				_ = entry.st.Close()
+				continue
+			}
+			return &pooledStream{ReadWriteCloser: entry.st, parent: p}, nil
+		default:
+			st, err := p.inner.OpenStream(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return &pooledStream{ReadWriteCloser: st, parent: p}, nil
+		}
 	}
-	st, err := p.inner.OpenStream(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &pooledStream{ReadWriteCloser: st, parent: p}, nil
 }
 
 // DiscardStream closes a broken/dirty stream instead of returning it to the pool.
 func DiscardStream(st io.ReadWriteCloser) {
+	if st == nil {
+		return
+	}
 	if ps, ok := st.(*pooledStream); ok {
-		ps.dirty = true
+		ps.discard()
+		return
 	}
 	_ = st.Close()
 }
@@ -66,8 +105,8 @@ func DiscardStream(st io.ReadWriteCloser) {
 func (p *PooledSession) Close() error {
 	for {
 		select {
-		case st := <-p.pool:
-			_ = st.Close()
+		case entry := <-p.pool:
+			_ = entry.st.Close()
 		default:
 			return p.inner.Close()
 		}
@@ -77,20 +116,38 @@ func (p *PooledSession) Close() error {
 type pooledStream struct {
 	io.ReadWriteCloser
 	parent *PooledSession
+	mu     sync.Mutex
 	dirty  bool
 	closed bool
 }
 
-func (s *pooledStream) Close() error {
+func (s *pooledStream) discard() {
+	s.mu.Lock()
+	s.dirty = true
 	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.mu.Unlock()
+	_ = s.ReadWriteCloser.Close()
+}
+
+func (s *pooledStream) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
-	if s.dirty {
+	dirty := s.dirty
+	s.mu.Unlock()
+
+	if dirty {
 		return s.ReadWriteCloser.Close()
 	}
 	select {
-	case s.parent.pool <- s.ReadWriteCloser:
+	case s.parent.pool <- pooledEntry{st: s.ReadWriteCloser, lastUsed: time.Now()}:
 		return nil
 	default:
 		return s.ReadWriteCloser.Close()
@@ -213,9 +270,21 @@ func ServeQUICWithOptions(ctx context.Context, listenAddr string, tlsConf *tls.C
 		_ = pconn.Close()
 		return fmt.Errorf("quic listen %s: %w", listenAddr, err)
 	}
+	var activeConns sync.WaitGroup
 	go func() {
 		<-ctx.Done()
+		// Stop accepting new QUIC connections immediately, then allow active transfers
+		// up to 30s to drain before tearing down the underlying transport.
 		_ = ln.Close()
+		done := make(chan struct{})
+		go func() {
+			activeConns.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+		}
 		_ = tr.Close()
 	}()
 	for {
@@ -226,13 +295,16 @@ func ServeQUICWithOptions(ctx context.Context, listenAddr string, tlsConf *tls.C
 			}
 			return fmt.Errorf("quic accept: %w", err)
 		}
+		activeConns.Add(1)
 		go func(c *quic.Conn) {
+			defer activeConns.Done()
+			connCtx := c.Context()
 			for {
-				st, err := c.AcceptStream(ctx)
+				st, err := c.AcceptStream(connCtx)
 				if err != nil {
 					return
 				}
-				go handler(ctx, st)
+				go handler(connCtx, st)
 			}
 		}(conn)
 	}

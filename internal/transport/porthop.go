@@ -101,7 +101,7 @@ func VerifySPAPacket(psk []byte, pkt []byte, now time.Time) (string, bool) {
 type StealthPacketConn struct {
 	net.PacketConn
 	psk        []byte
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	allowedIPs map[string]time.Time
 	seenNonces map[string]time.Time
 }
@@ -156,18 +156,25 @@ func (s *StealthPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			continue // Never forward SPA packet into QUIC stack
 		}
 
-		// Data path: zero overhead once peer IP is authorized
-		s.mu.Lock()
+		// Data path: fast RLock check; only upgrade to write lock when lease < half TTL.
+		s.mu.RLock()
 		exp, ok := s.allowedIPs[ipKey]
+		s.mu.RUnlock()
 		if ok && now.Before(exp) {
-			s.allowedIPs[ipKey] = now.Add(spaPeerLeaseTTL)
-			s.mu.Unlock()
+			if exp.Sub(now) < spaPeerLeaseTTL/2 {
+				s.mu.Lock()
+				s.allowedIPs[ipKey] = now.Add(spaPeerLeaseTTL)
+				s.mu.Unlock()
+			}
 			return n, addr, nil
 		}
 		if ok {
-			delete(s.allowedIPs, ipKey)
+			s.mu.Lock()
+			if curExp, still := s.allowedIPs[ipKey]; still && !now.Before(curExp) {
+				delete(s.allowedIPs, ipKey)
+			}
+			s.mu.Unlock()
 		}
-		s.mu.Unlock()
 		// Unauthorized source: silently drop!
 	}
 }

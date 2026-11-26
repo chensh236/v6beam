@@ -156,8 +156,15 @@ func servePortHopLoop(
 		active = make(map[int]*activeListener)
 	)
 	reconcile := func() {
-		curP, prevP := transport.DeriveHopPorts(psk, hopBase, hopSpan, hopInterval, time.Now())
+		now := time.Now()
+		curP, prevP := transport.DeriveHopPorts(psk, hopBase, hopSpan, hopInterval, now)
 		want := map[int]bool{curP: true, prevP: true}
+		// Pre-open next slot 30s ahead of boundary to eliminate boundary blind windows.
+		rem := int64(hopInterval) - (now.UTC().Unix() % int64(hopInterval))
+		if rem <= 30 {
+			nextP, _ := transport.DeriveHopPorts(psk, hopBase, hopSpan, hopInterval, now.Add(time.Duration(rem+1)*time.Second))
+			want[nextP] = true
+		}
 
 		mu.Lock()
 		defer mu.Unlock()
@@ -180,7 +187,7 @@ func servePortHopLoop(
 			lctx, lcancel := context.WithCancel(ctx)
 			active[p] = &activeListener{cancel: lcancel}
 			if mode == transport.ModeQUIC || mode == transport.ModeBoth {
-				log.Printf("port-hop listening on udp6 %s (QUIC + mTLS 1.3, stealth=%v)", laddr, len(stealthPSK) > 0)
+				log.Printf("port-hop listening on udp %s (QUIC + mTLS 1.3, stealth=%v)", laddr, len(stealthPSK) > 0)
 				go func(a string) {
 					if err := transport.ServeQUICWithOptions(lctx, a, tlsConf.Clone(), stealthPSK, srv.HandleStream); err != nil && lctx.Err() == nil {
 						log.Printf("quic listener %s stopped: %v", a, err)
@@ -188,7 +195,7 @@ func servePortHopLoop(
 				}(laddr)
 			}
 			if mode == transport.ModeTCPTLS || mode == transport.ModeBoth {
-				log.Printf("port-hop listening on tcp6 %s (Multi-stream TCP-TLS 1.3)", laddr)
+				log.Printf("port-hop listening on tcp %s (Multi-stream TCP-TLS 1.3)", laddr)
 				go func(a string) {
 					if err := transport.ServeTCPTLS(lctx, a, tlsConf.Clone(), srv.HandleStream); err != nil && lctx.Err() == nil {
 						log.Printf("tcp-tls listener %s stopped: %v", a, err)
@@ -199,7 +206,7 @@ func servePortHopLoop(
 	}
 
 	reconcile()
-	tick := time.NewTicker(10 * time.Second)
+	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {
 		select {
@@ -414,8 +421,8 @@ func runPullBatch(args []string) {
 			continue
 		}
 		ps := transport.NewPooledSession(rawSess, *streams+4)
-		// Return probe stream cleanly to warm pool by closing through a wrapper or closing raw
-		_ = probe.Close()
+		// Put warm probe stream directly into pool to save 1 TLS handshake.
+		ps.PutWarm(probe)
 		pooled = ps
 		activeAddr = cand
 		break

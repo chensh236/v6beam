@@ -371,25 +371,40 @@ func Pull(ctx context.Context, opts PullOptions) (*TransferStats, error) {
 
 	start := time.Now()
 
-	// 1. Control stream: fetch manifest
-	ctrl, err := opts.Session.OpenStream(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("open control stream: %w", err)
-	}
+	// 1. Control stream: fetch manifest (with 1 auto-retry on stale pooled stream)
 	req := &protocol.PullManifestReq{
 		RemotePath: opts.RemotePath,
 		ChunkSize:  opts.ChunkSize,
 	}
-	if err := protocol.WriteJSONFrame(ctrl, protocol.OpPullManifest, req); err != nil {
-		_ = ctrl.Close()
-		return nil, fmt.Errorf("send manifest req: %w", err)
-	}
 	var manifest protocol.ManifestResp
-	if _, err := protocol.ReadJSONFrame(ctrl, &manifest); err != nil {
-		_ = ctrl.Close()
-		return nil, fmt.Errorf("read manifest resp: %w", err)
+	maxCtrlAttempts := 1
+	if transport.IsPooled(opts.Session) {
+		maxCtrlAttempts = 2
 	}
-	_ = ctrl.Close()
+	var ctrlErr error
+	for attempt := 0; attempt < maxCtrlAttempts; attempt++ {
+		ctrl, err := opts.Session.OpenStream(ctx)
+		if err != nil {
+			ctrlErr = fmt.Errorf("open control stream: %w", err)
+			break
+		}
+		if err := protocol.WriteJSONFrame(ctrl, protocol.OpPullManifest, req); err != nil {
+			transport.DiscardStream(ctrl)
+			ctrlErr = fmt.Errorf("send manifest req: %w", err)
+			continue
+		}
+		if _, err := protocol.ReadJSONFrame(ctrl, &manifest); err != nil {
+			transport.DiscardStream(ctrl)
+			ctrlErr = fmt.Errorf("read manifest resp: %w", err)
+			continue
+		}
+		_ = ctrl.Close()
+		ctrlErr = nil
+		break
+	}
+	if ctrlErr != nil {
+		return nil, ctrlErr
+	}
 	if manifest.Error != "" {
 		return nil, fmt.Errorf("server manifest error: %s", manifest.Error)
 	}
@@ -482,10 +497,28 @@ func Pull(ctx context.Context, opts PullOptions) (*TransferStats, error) {
 				setErr(fmt.Errorf("open worker stream: %w", err))
 				return
 			}
-			streamDirty := false
-			defer func() {
-				if streamDirty {
+			var (
+				discardOnce sync.Once
+				discarded   atomic.Bool
+			)
+			discardNow := func() {
+				discardOnce.Do(func() {
+					discarded.Store(true)
 					transport.DiscardStream(stream)
+				})
+			}
+			stopWatch := make(chan struct{})
+			go func() {
+				select {
+				case <-runCtx.Done():
+					discardNow()
+				case <-stopWatch:
+				}
+			}()
+			defer func() {
+				close(stopWatch)
+				if discarded.Load() || runCtx.Err() != nil {
+					discardNow()
 				} else {
 					_ = stream.Close()
 				}
@@ -516,11 +549,13 @@ func Pull(ctx context.Context, opts PullOptions) (*TransferStats, error) {
 					}
 					if err := protocol.WriteJSONFrame(stream, protocol.OpRequestChunk, creq); err != nil {
 						writeErr = fmt.Errorf("write chunk req %d: %w", chunkIdx, err)
+						discardNow()
 						return
 					}
 					select {
 					case inFlight <- chunkIdx:
 					case <-runCtx.Done():
+						discardNow()
 						return
 					}
 				}
@@ -529,12 +564,12 @@ func Pull(ctx context.Context, opts PullOptions) (*TransferStats, error) {
 			for chunkIdx := range inFlight {
 				frame, err := protocol.ReadChunkFrame(stream)
 				if err != nil {
-					streamDirty = true
+					discardNow()
 					setErr(fmt.Errorf("read chunk %d: %w", chunkIdx, err))
 					break
 				}
 				if frame.ChunkIndex != chunkIdx {
-					streamDirty = true
+					discardNow()
 					setErr(fmt.Errorf("chunk index mismatch: got %d want %d", frame.ChunkIndex, chunkIdx))
 					break
 				}
@@ -542,19 +577,19 @@ func Pull(ctx context.Context, opts PullOptions) (*TransferStats, error) {
 
 				plain, err := codec.Open(tid, frame.ChunkIndex, frame.RawLen, frame.Flags, frame.Ciphertext)
 				if err != nil {
-					streamDirty = true
+					discardNow()
 					setErr(err)
 					break
 				}
 				gotHash := sha256.Sum256(plain)
 				if gotHash != frame.PlainHash {
-					streamDirty = true
+					discardNow()
 					setErr(fmt.Errorf("chunk %d sha256 mismatch", chunkIdx))
 					break
 				}
 				offset := int64(chunkIdx) * manifest.ChunkSize
 				if _, err := partFile.WriteAt(plain, offset); err != nil {
-					streamDirty = true
+					discardNow()
 					setErr(fmt.Errorf("write chunk %d: %w", chunkIdx, err))
 					break
 				}
@@ -567,9 +602,13 @@ func Pull(ctx context.Context, opts PullOptions) (*TransferStats, error) {
 				}
 				stateMu.Unlock()
 			}
+			// Always tear down dirty/cancelled stream BEFORE waiting on writer so writer cannot block forever.
+			if discarded.Load() || runCtx.Err() != nil {
+				discardNow()
+			}
 			wwg.Wait()
 			if writeErr != nil {
-				streamDirty = true
+				discardNow()
 				setErr(writeErr)
 			}
 		}()

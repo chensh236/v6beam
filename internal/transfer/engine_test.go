@@ -317,3 +317,140 @@ func TestPipelinedAESGCMPooledBatchAndIPv4DualStack(t *testing.T) {
 		}
 	}
 }
+
+func TestPipelinedMidCancelDoesNotDeadlockOrPoisonPool(t *testing.T) {
+	keysDir := t.TempDir()
+	rootDir := t.TempDir()
+	outDir := t.TempDir()
+
+	if err := crypto.GenerateKeyBundle(keysDir, "127.0.0.1,::1,localhost"); err != nil {
+		t.Fatalf("GenerateKeyBundle: %v", err)
+	}
+	srvTLS, err := crypto.LoadServerTLS(
+		filepath.Join(keysDir, "server.crt"),
+		filepath.Join(keysDir, "server.key"),
+		filepath.Join(keysDir, "ca.crt"),
+	)
+	if err != nil {
+		t.Fatalf("LoadServerTLS: %v", err)
+	}
+	cliTLS, err := crypto.LoadClientTLS(
+		filepath.Join(keysDir, "client.crt"),
+		filepath.Join(keysDir, "client.key"),
+		filepath.Join(keysDir, "ca.crt"),
+		"v6beam-server",
+	)
+	if err != nil {
+		t.Fatalf("LoadClientTLS: %v", err)
+	}
+	psk, err := crypto.LoadPSK(filepath.Join(keysDir, "payload.psk"))
+	if err != nil {
+		t.Fatalf("LoadPSK: %v", err)
+	}
+
+	// 8 MiB file (64 chunks of 128 KiB) to reliably trigger mid-transfer cancel
+	big := make([]byte, 8*1024*1024)
+	_, _ = rand.Read(big)
+	if err := os.WriteFile(filepath.Join(rootDir, "big.bin"), big, 0o644); err != nil {
+		t.Fatalf("write big.bin: %v", err)
+	}
+	wantBig := sha256.Sum256(big)
+	wantBigHex := hex.EncodeToString(wantBig[:])
+
+	small := make([]byte, 512*1024)
+	_, _ = rand.Read(small)
+	if err := os.WriteFile(filepath.Join(rootDir, "clean.bin"), small, 0o644); err != nil {
+		t.Fatalf("write clean.bin: %v", err)
+	}
+	wantSmall := sha256.Sum256(small)
+	wantSmallHex := hex.EncodeToString(wantSmall[:])
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp4: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	srv := NewServer(rootDir, psk, false)
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	defer srvCancel()
+	go func() { _ = transport.ServeTCPTLS(srvCtx, addr, srvTLS.Clone(), srv.HandleStream) }()
+	time.Sleep(100 * time.Millisecond)
+
+	rawSess, err := transport.Dial(srvCtx, transport.ModeTCPTLS, addr, cliTLS.Clone())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	pooled := transport.NewPooledSession(rawSess, 8)
+	defer pooled.Close()
+
+	// Cancel mid-transfer across multiple streams + pipeline=4; must exit promptly without deadlock
+	cancelCtx, cancel := context.WithTimeout(srvCtx, 12*time.Millisecond)
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		_, err := Pull(cancelCtx, PullOptions{
+			Transport:  transport.ModeTCPTLS,
+			Addr:       addr,
+			RemotePath: "big.bin",
+			OutPath:    filepath.Join(outDir, "big_cancel.bin"),
+			Streams:    4,
+			Pipeline:   4,
+			ChunkSize:  128 * 1024,
+			EnableZstd: false,
+			Cipher:     crypto.CipherAESGCM,
+			PSK:        psk,
+			Session:    pooled,
+		})
+		doneCh <- err
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("deadlock detected on mid-transfer pipeline cancel")
+	}
+
+	// Reusing the SAME PooledSession must succeed cleanly with zero dirty-stream framing corruption
+	st1, err := Pull(srvCtx, PullOptions{
+		Transport:  transport.ModeTCPTLS,
+		Addr:       addr,
+		RemotePath: "clean.bin",
+		OutPath:    filepath.Join(outDir, "clean_after_cancel.bin"),
+		Streams:    4,
+		Pipeline:   4,
+		ChunkSize:  128 * 1024,
+		EnableZstd: false,
+		Cipher:     crypto.CipherAESGCM,
+		PSK:        psk,
+		Session:    pooled,
+	})
+	if err != nil {
+		t.Fatalf("subsequent Pull on reused PooledSession failed (pool poisoned?): %v", err)
+	}
+	if st1.FileSHA256 != wantSmallHex {
+		t.Fatalf("clean.bin sha256 mismatch: got %s want %s", st1.FileSHA256, wantSmallHex)
+	}
+
+	// Resume the cancelled big.bin on the same PooledSession
+	st2, err := Pull(srvCtx, PullOptions{
+		Transport:  transport.ModeTCPTLS,
+		Addr:       addr,
+		RemotePath: "big.bin",
+		OutPath:    filepath.Join(outDir, "big_cancel.bin"),
+		Streams:    4,
+		Pipeline:   4,
+		ChunkSize:  128 * 1024,
+		EnableZstd: false,
+		Cipher:     crypto.CipherAESGCM,
+		PSK:        psk,
+		Session:    pooled,
+	})
+	if err != nil {
+		t.Fatalf("resumed big.bin Pull failed: %v", err)
+	}
+	if st2.FileSHA256 != wantBigHex {
+		t.Fatalf("resumed big.bin sha256 mismatch: got %s want %s", st2.FileSHA256, wantBigHex)
+	}
+}
