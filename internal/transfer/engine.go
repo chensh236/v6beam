@@ -148,10 +148,10 @@ func (s *Server) HandleStream(ctx context.Context, stream io.ReadWriteCloser) {
 
 	// Per-stream cached codec & open file for chunk pull hot path
 	var (
-		cachedSalt  string
-		cachedCodec *crypto.ChunkCodec
-		cachedPath  string
-		cachedFile  *os.File
+		cachedCodecKey string
+		cachedCodec    *crypto.ChunkCodec
+		cachedPath     string
+		cachedFile     *os.File
 	)
 	defer func() {
 		if cachedCodec != nil {
@@ -218,7 +218,8 @@ func (s *Server) HandleStream(ctx context.Context, stream io.ReadWriteCloser) {
 				cachedFile = f
 				cachedPath = fullPath
 			}
-			if cachedSalt != req.SaltHex {
+			codecKey := req.SaltHex + ":" + req.Cipher
+			if cachedCodecKey != codecKey {
 				salt, err := hex.DecodeString(req.SaltHex)
 				if err != nil {
 					return
@@ -226,12 +227,12 @@ func (s *Server) HandleStream(ctx context.Context, stream io.ReadWriteCloser) {
 				if cachedCodec != nil {
 					cachedCodec.Close()
 				}
-				codec, err := crypto.NewChunkCodec(s.PSK, salt, req.ZstdLevel)
+				codec, err := crypto.NewChunkCodecWithCipher(s.PSK, salt, req.ZstdLevel, req.Cipher)
 				if err != nil {
 					return
 				}
 				cachedCodec = codec
-				cachedSalt = req.SaltHex
+				cachedCodecKey = codecKey
 			}
 			tidBytes, err := hex.DecodeString(req.TransferID)
 			if err != nil || len(tidBytes) != 16 {
@@ -344,17 +345,25 @@ type PullOptions struct {
 	RemotePath string
 	OutPath    string
 	Streams    int
+	Pipeline   int    // In-flight pipelined chunk requests per stream (eliminates inter-chunk RTT gaps)
 	ChunkSize  int64
 	ZstdLevel  int
 	EnableZstd bool
+	Cipher     string // "aes-gcm" or "chacha20"
 	PSK        []byte
 	Session    transport.ClientSession
 }
 
-// Pull downloads RemotePath to OutPath using parallel encrypted chunks with SHA-256 resume.
+// Pull downloads RemotePath to OutPath using parallel pipelined encrypted chunks with SHA-256 resume.
 func Pull(ctx context.Context, opts PullOptions) (*TransferStats, error) {
 	if opts.Streams < 1 {
 		opts.Streams = 4
+	}
+	if opts.Pipeline < 1 {
+		opts.Pipeline = 4
+	}
+	if opts.Cipher == "" {
+		opts.Cipher = crypto.CipherAESGCM
 	}
 	if opts.ChunkSize < MinChunkSize || opts.ChunkSize > MaxChunkSize {
 		opts.ChunkSize = DefaultChunkSize
@@ -461,7 +470,7 @@ func Pull(ctx context.Context, opts PullOptions) (*TransferStats, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			codec, err := crypto.NewChunkCodec(opts.PSK, saltBytes, opts.ZstdLevel)
+			codec, err := crypto.NewChunkCodecWithCipher(opts.PSK, saltBytes, opts.ZstdLevel, opts.Cipher)
 			if err != nil {
 				setErr(err)
 				return
@@ -473,50 +482,81 @@ func Pull(ctx context.Context, opts PullOptions) (*TransferStats, error) {
 				setErr(fmt.Errorf("open worker stream: %w", err))
 				return
 			}
-			defer stream.Close()
+			streamDirty := false
+			defer func() {
+				if streamDirty {
+					transport.DiscardStream(stream)
+				} else {
+					_ = stream.Close()
+				}
+			}()
 
-			for chunkIdx := range jobs {
-				if runCtx.Err() != nil {
-					return
+			// Full-duplex pipelining: writer pre-issues up to opts.Pipeline requests ahead
+			// so the trans-oceanic pipe stays saturated with zero inter-chunk RTT idle gaps.
+			inFlight := make(chan uint32, opts.Pipeline)
+			var writeErr error
+			var wwg sync.WaitGroup
+			wwg.Add(1)
+			go func() {
+				defer wwg.Done()
+				defer close(inFlight)
+				for chunkIdx := range jobs {
+					if runCtx.Err() != nil {
+						return
+					}
+					creq := &protocol.ChunkRequest{
+						RemotePath: opts.RemotePath,
+						TransferID: manifest.TransferID,
+						SaltHex:    manifest.SaltHex,
+						ChunkSize:  manifest.ChunkSize,
+						ChunkIndex: chunkIdx,
+						ZstdLevel:  opts.ZstdLevel,
+						EnableZstd: opts.EnableZstd,
+						Cipher:     opts.Cipher,
+					}
+					if err := protocol.WriteJSONFrame(stream, protocol.OpRequestChunk, creq); err != nil {
+						writeErr = fmt.Errorf("write chunk req %d: %w", chunkIdx, err)
+						return
+					}
+					select {
+					case inFlight <- chunkIdx:
+					case <-runCtx.Done():
+						return
+					}
 				}
-				creq := &protocol.ChunkRequest{
-					RemotePath: opts.RemotePath,
-					TransferID: manifest.TransferID,
-					SaltHex:    manifest.SaltHex,
-					ChunkSize:  manifest.ChunkSize,
-					ChunkIndex: chunkIdx,
-					ZstdLevel:  opts.ZstdLevel,
-					EnableZstd: opts.EnableZstd,
-				}
-				if err := protocol.WriteJSONFrame(stream, protocol.OpRequestChunk, creq); err != nil {
-					setErr(fmt.Errorf("write chunk req %d: %w", chunkIdx, err))
-					return
-				}
+			}()
+
+			for chunkIdx := range inFlight {
 				frame, err := protocol.ReadChunkFrame(stream)
 				if err != nil {
+					streamDirty = true
 					setErr(fmt.Errorf("read chunk %d: %w", chunkIdx, err))
-					return
+					break
 				}
 				if frame.ChunkIndex != chunkIdx {
+					streamDirty = true
 					setErr(fmt.Errorf("chunk index mismatch: got %d want %d", frame.ChunkIndex, chunkIdx))
-					return
+					break
 				}
 				wireBytes.Add(int64(len(frame.Ciphertext)) + 46)
 
 				plain, err := codec.Open(tid, frame.ChunkIndex, frame.RawLen, frame.Flags, frame.Ciphertext)
 				if err != nil {
+					streamDirty = true
 					setErr(err)
-					return
+					break
 				}
 				gotHash := sha256.Sum256(plain)
 				if gotHash != frame.PlainHash {
+					streamDirty = true
 					setErr(fmt.Errorf("chunk %d sha256 mismatch", chunkIdx))
-					return
+					break
 				}
 				offset := int64(chunkIdx) * manifest.ChunkSize
 				if _, err := partFile.WriteAt(plain, offset); err != nil {
+					streamDirty = true
 					setErr(fmt.Errorf("write chunk %d: %w", chunkIdx, err))
-					return
+					break
 				}
 				sentCount.Add(1)
 
@@ -526,6 +566,11 @@ func Pull(ctx context.Context, opts PullOptions) (*TransferStats, error) {
 					_ = saveStateAtomic(metaPath, state)
 				}
 				stateMu.Unlock()
+			}
+			wwg.Wait()
+			if writeErr != nil {
+				streamDirty = true
+				setErr(writeErr)
 			}
 		}()
 	}

@@ -24,6 +24,79 @@ type ClientSession interface {
 	Close() error
 }
 
+// PooledSession wraps any ClientSession to reuse already-established warm streams
+// across multiple sequential or batched file transfers (eliminates repeated TLS handshakes
+// and BBR slow-start across multi-file syncs).
+type PooledSession struct {
+	inner ClientSession
+	pool  chan io.ReadWriteCloser
+}
+
+func NewPooledSession(inner ClientSession, capacity int) *PooledSession {
+	if capacity < 1 {
+		capacity = 16
+	}
+	return &PooledSession{
+		inner: inner,
+		pool:  make(chan io.ReadWriteCloser, capacity),
+	}
+}
+
+func (p *PooledSession) OpenStream(ctx context.Context) (io.ReadWriteCloser, error) {
+	select {
+	case st := <-p.pool:
+		return &pooledStream{ReadWriteCloser: st, parent: p}, nil
+	default:
+	}
+	st, err := p.inner.OpenStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &pooledStream{ReadWriteCloser: st, parent: p}, nil
+}
+
+// DiscardStream closes a broken/dirty stream instead of returning it to the pool.
+func DiscardStream(st io.ReadWriteCloser) {
+	if ps, ok := st.(*pooledStream); ok {
+		ps.dirty = true
+	}
+	_ = st.Close()
+}
+
+func (p *PooledSession) Close() error {
+	for {
+		select {
+		case st := <-p.pool:
+			_ = st.Close()
+		default:
+			return p.inner.Close()
+		}
+	}
+}
+
+type pooledStream struct {
+	io.ReadWriteCloser
+	parent *PooledSession
+	dirty  bool
+	closed bool
+}
+
+func (s *pooledStream) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.dirty {
+		return s.ReadWriteCloser.Close()
+	}
+	select {
+	case s.parent.pool <- s.ReadWriteCloser:
+		return nil
+	default:
+		return s.ReadWriteCloser.Close()
+	}
+}
+
 // StreamHandler handles an accepted bidirectional stream on the server.
 type StreamHandler func(ctx context.Context, stream io.ReadWriteCloser)
 
@@ -71,6 +144,10 @@ type tcpTLSClientSession struct {
 }
 
 func DialTCPTLS(_ context.Context, addr string, tlsConf *tls.Config) (ClientSession, error) {
+	cloned := tlsConf.Clone()
+	if cloned.ClientSessionCache == nil {
+		cloned.ClientSessionCache = tls.NewLRUClientSessionCache(64)
+	}
 	d := net.Dialer{
 		Timeout:   15 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -81,15 +158,15 @@ func DialTCPTLS(_ context.Context, addr string, tlsConf *tls.Config) (ClientSess
 	}
 	return &tcpTLSClientSession{
 		addr:    addr,
-		tlsConf: tlsConf.Clone(),
+		tlsConf: cloned,
 		dialer:  d,
 	}, nil
 }
 
 func (s *tcpTLSClientSession) OpenStream(ctx context.Context) (io.ReadWriteCloser, error) {
-	rawConn, err := s.dialer.DialContext(ctx, "tcp6", s.addr)
+	rawConn, err := s.dialer.DialContext(ctx, "tcp", s.addr)
 	if err != nil {
-		return nil, fmt.Errorf("tcp6 dial %s: %w", s.addr, err)
+		return nil, fmt.Errorf("tcp dial %s: %w", s.addr, err)
 	}
 	if tc, ok := rawConn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -120,11 +197,11 @@ func Dial(ctx context.Context, mode, addr string, tlsConf *tls.Config) (ClientSe
 
 // --- Server Listeners ---
 
-// ServeQUICWithOptions listens for QUIC over udp6 with optional zero-overhead SPA stealth gating.
+// ServeQUICWithOptions listens for QUIC over dual-stack udp with optional zero-overhead SPA stealth gating.
 func ServeQUICWithOptions(ctx context.Context, listenAddr string, tlsConf *tls.Config, stealthPSK []byte, handler StreamHandler) error {
-	rawConn, err := net.ListenPacket("udp6", listenAddr)
+	rawConn, err := net.ListenPacket("udp", listenAddr)
 	if err != nil {
-		return fmt.Errorf("udp6 listen %s: %w", listenAddr, err)
+		return fmt.Errorf("udp listen %s: %w", listenAddr, err)
 	}
 	pconn := rawConn
 	if len(stealthPSK) > 0 {
@@ -170,9 +247,9 @@ func SendSPAKnock(addr string, psk []byte, copies int) error {
 	if copies < 1 {
 		copies = 2
 	}
-	conn, err := net.DialTimeout("udp6", addr, 5*time.Second)
+	conn, err := net.DialTimeout("udp", addr, 5*time.Second)
 	if err != nil {
-		return fmt.Errorf("spa udp6 dial %s: %w", addr, err)
+		return fmt.Errorf("spa udp dial %s: %w", addr, err)
 	}
 	defer conn.Close()
 	for i := 0; i < copies; i++ {
@@ -196,9 +273,9 @@ func ServeTCPTLS(ctx context.Context, listenAddr string, tlsConf *tls.Config, ha
 			return nil
 		},
 	}
-	rawLn, err := lc.Listen(ctx, "tcp6", listenAddr)
+	rawLn, err := lc.Listen(ctx, "tcp", listenAddr)
 	if err != nil {
-		return fmt.Errorf("tcp6 listen %s: %w", listenAddr, err)
+		return fmt.Errorf("tcp listen %s: %w", listenAddr, err)
 	}
 	tlsLn := tls.NewListener(rawLn, tlsConf)
 	go func() {

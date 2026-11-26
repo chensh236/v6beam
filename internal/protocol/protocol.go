@@ -61,6 +61,7 @@ type ChunkRequest struct {
 	ChunkIndex uint32 `json:"chunk_index"`
 	ZstdLevel  int    `json:"zstd_level"`
 	EnableZstd bool   `json:"enable_zstd"`
+	Cipher     string `json:"cipher,omitempty"`
 }
 
 type ChunkAck struct {

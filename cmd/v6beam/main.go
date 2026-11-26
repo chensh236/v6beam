@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -19,7 +20,7 @@ import (
 	"v6beam/internal/transport"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
@@ -34,6 +35,8 @@ func main() {
 		runServe(os.Args[2:])
 	case "pull":
 		runPull(os.Args[2:])
+	case "pull-batch":
+		runPullBatch(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Printf("v6beam %s\n", version)
 	default:
@@ -43,12 +46,13 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `v6beam %s - Encrypted IPv6 high-port file transfer (QUIC / Multi-stream TCP-TLS)
+	fmt.Fprintf(os.Stderr, `v6beam %s - Encrypted dual-stack IPv6/IPv4 high-port file transfer (QUIC / Pipelined Multi-stream TCP-TLS)
 
 Usage:
-  v6beam keygen --out <dir> [--hosts "<ip_or_dns>,..."]
-  v6beam serve  --listen "[::]:51443" --root <dir> --keys <dir> [--transport both|quic|tcp-tls]
-  v6beam pull   --addr "[<ipv6>]:51443" --remote <relpath> --out <file> --keys <dir> [options]
+  v6beam keygen     --out <dir> [--hosts "<ip_or_dns>,..."]
+  v6beam serve      --listen "[::]:51443" --root <dir> --keys <dir> [--transport both|quic|tcp-tls] [--port-hop] [--stealth]
+  v6beam pull       --addr "[<ip>]:51443" --remote <relpath> --out <file> --keys <dir> [options]
+  v6beam pull-batch --addr "[<ip>]:51443" --remotes "f1,f2,..." --out-dir <dir> --keys <dir> [options]
   v6beam version
 `, version)
 }
@@ -214,8 +218,10 @@ func runPull(args []string) {
 	remote := fs.String("remote", "", "remote file path relative to server root")
 	out := fs.String("out", "", "local output file path")
 	keysDir := fs.String("keys", "./keys", "directory containing ca.crt, client.crt, client.key, payload.psk")
-	mode := fs.String("transport", transport.ModeQUIC, "transport mode: quic or tcp-tls")
-	streams := fs.Int("streams", 4, "number of parallel streams")
+	mode := fs.String("transport", transport.ModeTCPTLS, "transport mode: tcp-tls or quic")
+	streams := fs.Int("streams", 8, "number of parallel streams")
+	pipeline := fs.Int("pipeline", 4, "in-flight pipelined chunks per stream")
+	cipherName := fs.String("cipher", crypto.CipherAESGCM, "payload AEAD cipher: aes-gcm or chacha20")
 	chunkSize := fs.Int64("chunk-size", transfer.DefaultChunkSize, "chunk size in bytes (64KiB..16MiB)")
 	zstdLevel := fs.Int("zstd-level", 2, "zstd compression level (1=fastest, 2=default, 3=better)")
 	noZstd := fs.Bool("no-zstd", false, "disable zstd payload compression")
@@ -286,9 +292,11 @@ func runPull(args []string) {
 			RemotePath: *remote,
 			OutPath:    *out,
 			Streams:    *streams,
+			Pipeline:   *pipeline,
 			ChunkSize:  *chunkSize,
 			ZstdLevel:  *zstdLevel,
 			EnableZstd: !*noZstd,
+			Cipher:     *cipherName,
 			PSK:        psk,
 			Session:    sess,
 		})
@@ -313,4 +321,154 @@ func runPull(args []string) {
 	fmt.Printf("OK transport=%s streams=%d size=%d wire=%d chunks=%d(resumed=%d) time=%.3fs speed=%.2f MiB/s sha256=%s\n",
 		stats.Transport, stats.Streams, stats.FileSize, stats.WireBytes,
 		stats.ChunksTotal, stats.ChunksResumed, stats.DurationSec, stats.ThroughputMBps, stats.FileSHA256[:16])
+}
+
+// runPullBatch reuses a single warm persistent stream pool across multiple remote files,
+// eliminating repeated TCP+TLS handshakes and BBR slow-start on small/medium batches.
+func runPullBatch(args []string) {
+	fs := flag.NewFlagSet("pull-batch", flag.ExitOnError)
+	addr := fs.String("addr", "[::1]:51443", "target server address")
+	remotes := fs.String("remotes", "", "comma-separated remote file paths relative to server root")
+	outDir := fs.String("out-dir", ".", "local output directory")
+	keysDir := fs.String("keys", "./keys", "directory containing ca.crt, client.crt, client.key, payload.psk")
+	mode := fs.String("transport", transport.ModeTCPTLS, "transport mode: tcp-tls or quic")
+	streams := fs.Int("streams", 8, "number of parallel streams in warm pool")
+	pipeline := fs.Int("pipeline", 4, "in-flight pipelined chunks per stream")
+	cipherName := fs.String("cipher", crypto.CipherAESGCM, "payload AEAD cipher: aes-gcm or chacha20")
+	chunkSize := fs.Int64("chunk-size", 1024*1024, "chunk size in bytes")
+	zstdLevel := fs.Int("zstd-level", 2, "zstd compression level")
+	noZstd := fs.Bool("no-zstd", true, "disable zstd payload compression")
+	serverName := fs.String("server-name", "v6beam-server", "TLS server name")
+	stealth := fs.Bool("stealth", false, "send SPA knock before dialing stealth QUIC server")
+	portHop := fs.Bool("port-hop", false, "derive deterministic time-window target port from payload.psk")
+	hopBase := fs.Int("hop-base", transport.DefaultHopBase, "port-hop base port")
+	hopSpan := fs.Int("hop-span", transport.DefaultHopSpan, "port-hop port range span")
+	hopInterval := fs.Int("hop-interval", transport.DefaultHopInterval, "port-hop window interval seconds")
+	jsonOut := fs.Bool("json", false, "output batch stats as JSON")
+	_ = fs.Parse(args)
+
+	var fileList []string
+	for _, r := range strings.Split(*remotes, ",") {
+		r = strings.TrimSpace(r)
+		if r != "" {
+			fileList = append(fileList, r)
+		}
+	}
+	if len(fileList) == 0 {
+		log.Fatalf("--remotes requires at least one file")
+	}
+
+	tlsConf, err := crypto.LoadClientTLS(
+		filepath.Join(*keysDir, "client.crt"),
+		filepath.Join(*keysDir, "client.key"),
+		filepath.Join(*keysDir, "ca.crt"),
+		*serverName,
+	)
+	if err != nil {
+		log.Fatalf("load client tls: %v", err)
+	}
+	psk, err := crypto.LoadPSK(filepath.Join(*keysDir, "payload.psk"))
+	if err != nil {
+		log.Fatalf("load psk: %v", err)
+	}
+
+	candidateAddrs := []string{*addr}
+	if *portHop {
+		curP, prevP := transport.DeriveHopPorts(psk, *hopBase, *hopSpan, *hopInterval, time.Now())
+		a1, err1 := transport.ReplaceHostPort(*addr, curP)
+		a2, err2 := transport.ReplaceHostPort(*addr, prevP)
+		if err1 != nil || err2 != nil {
+			log.Fatalf("port-hop addr error: %v %v", err1, err2)
+		}
+		candidateAddrs = []string{a1}
+		if a2 != a1 {
+			candidateAddrs = append(candidateAddrs, a2)
+		}
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	var (
+		pooled     *transport.PooledSession
+		activeAddr string
+		dialErr    error
+	)
+	for _, cand := range candidateAddrs {
+		if *stealth && *mode == transport.ModeQUIC {
+			if err := transport.SendSPAKnock(cand, psk, 2); err != nil {
+				dialErr = err
+				continue
+			}
+		}
+		rawSess, err := transport.Dial(ctx, *mode, cand, tlsConf)
+		if err != nil {
+			dialErr = err
+			continue
+		}
+		// Probe connectivity with one stream before committing to this port candidate
+		probe, err := rawSess.OpenStream(ctx)
+		if err != nil {
+			_ = rawSess.Close()
+			dialErr = err
+			continue
+		}
+		ps := transport.NewPooledSession(rawSess, *streams+4)
+		// Return probe stream cleanly to warm pool by closing through a wrapper or closing raw
+		_ = probe.Close()
+		pooled = ps
+		activeAddr = cand
+		break
+	}
+	if pooled == nil {
+		log.Fatalf("pull-batch connect failed: %v", dialErr)
+	}
+	defer pooled.Close()
+
+	tStart := time.Now()
+	var (
+		totalBytes int64
+		results    []*transfer.TransferStats
+	)
+	for _, rel := range fileList {
+		dst := filepath.Join(*outDir, filepath.Base(rel))
+		st, err := transfer.Pull(ctx, transfer.PullOptions{
+			Transport:  *mode,
+			Addr:       activeAddr,
+			RemotePath: rel,
+			OutPath:    dst,
+			Streams:    *streams,
+			Pipeline:   *pipeline,
+			ChunkSize:  *chunkSize,
+			ZstdLevel:  *zstdLevel,
+			EnableZstd: !*noZstd,
+			Cipher:     *cipherName,
+			PSK:        psk,
+			Session:    pooled,
+		})
+		if err != nil {
+			log.Fatalf("pull-batch failed on %s: %v", rel, err)
+		}
+		totalBytes += st.FileSize
+		results = append(results, st)
+	}
+	dur := time.Since(tStart).Seconds()
+	mbps := 0.0
+	if dur > 0 {
+		mbps = (float64(totalBytes) / (1024.0 * 1024.0)) / dur
+	}
+	if *jsonOut {
+		b, _ := json.MarshalIndent(map[string]any{
+			"ok":              true,
+			"files":           len(results),
+			"total_bytes":     totalBytes,
+			"duration_sec":    dur,
+			"throughput_mbps": mbps,
+			"items":           results,
+		}, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	fmt.Printf("BATCH_OK files=%d transport=%s streams=%d pipeline=%d cipher=%s total_bytes=%d time=%.3fs speed=%.2f MiB/s\n",
+		len(results), *mode, *streams, *pipeline, *cipherName, totalBytes, dur, mbps)
 }

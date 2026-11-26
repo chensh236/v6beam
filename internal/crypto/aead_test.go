@@ -94,3 +94,47 @@ func TestChunkCodecRoundTripAndTamper(t *testing.T) {
 		t.Fatalf("random roundtrip failed: %v", err)
 	}
 }
+
+func TestAESGCMCodecRoundTripAndMismatch(t *testing.T) {
+	psk := make([]byte, 32)
+	salt := make([]byte, 16)
+	var tid [16]byte
+	_, _ = rand.Read(psk)
+	_, _ = rand.Read(salt)
+	_, _ = rand.Read(tid[:])
+
+	codec, err := NewChunkCodecWithCipher(psk, salt, 2, CipherAESGCM)
+	if err != nil {
+		t.Fatalf("NewChunkCodecWithCipher aes-gcm: %v", err)
+	}
+	defer codec.Close()
+
+	plain := make([]byte, 128*1024)
+	_, _ = rand.Read(plain)
+	ct, flags, err := codec.Seal(tid, 3, plain, false)
+	if err != nil {
+		t.Fatalf("Seal aes-gcm: %v", err)
+	}
+	if flags&FlagCipherAESGCM == 0 {
+		t.Fatalf("expected FlagCipherAESGCM to be set")
+	}
+	got, err := codec.Open(tid, 3, uint32(len(plain)), flags, ct)
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("Open aes-gcm failed: %v", err)
+	}
+
+	// Opening with wrong cipher flag must fail
+	if _, err := codec.Open(tid, 3, uint32(len(plain)), flags&^FlagCipherAESGCM, ct); err == nil {
+		t.Fatalf("expected error on cipher flag mismatch")
+	}
+
+	// Opening AES-GCM frame with ChaCha20 codec must also fail
+	ccCodec, err := NewChunkCodecWithCipher(psk, salt, 2, CipherChaCha20)
+	if err != nil {
+		t.Fatalf("NewChunkCodecWithCipher chacha20: %v", err)
+	}
+	defer ccCodec.Close()
+	if _, err := ccCodec.Open(tid, 3, uint32(len(plain)), flags, ct); err == nil {
+		t.Fatalf("expected error opening aes-gcm frame with chacha20 codec")
+	}
+}

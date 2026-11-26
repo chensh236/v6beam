@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/binary"
@@ -13,33 +14,73 @@ import (
 )
 
 const (
-	FlagCompressed byte = 1 << 0
+	FlagCompressed   byte = 1 << 0
+	FlagCipherAESGCM byte = 1 << 1
+
+	CipherChaCha20 = "chacha20"
+	CipherAESGCM   = "aes-gcm"
 )
 
-// ChunkCodec performs zstd compression and ChaCha20-Poly1305 AEAD encryption per chunk.
+// ChunkCodec performs adaptive zstd compression and AEAD encryption per chunk.
+// Supports both ChaCha20-Poly1305 and hardware-accelerated AES-256-GCM.
 type ChunkCodec struct {
-	aead cipher.AEAD
-	salt []byte
-	enc  *zstd.Encoder
-	dec  *zstd.Decoder
+	aead       cipher.AEAD
+	cipherFlag byte
+	salt       []byte
+	enc        *zstd.Encoder
+	dec        *zstd.Decoder
 }
 
 // NewChunkCodec derives a per-session ChaCha20-Poly1305 key using HKDF-SHA256.
 func NewChunkCodec(psk []byte, salt []byte, zstdLevel int) (*ChunkCodec, error) {
+	return NewChunkCodecWithCipher(psk, salt, zstdLevel, CipherChaCha20)
+}
+
+// NewChunkCodecWithCipher derives a per-session AEAD key for either aes-gcm or chacha20.
+func NewChunkCodecWithCipher(psk []byte, salt []byte, zstdLevel int, cipherName string) (*ChunkCodec, error) {
 	if len(psk) != 32 {
 		return nil, fmt.Errorf("invalid psk length: %d", len(psk))
 	}
 	if len(salt) != 16 {
 		return nil, fmt.Errorf("invalid salt length: %d", len(salt))
 	}
-	r := hkdf.New(sha256.New, psk, salt, []byte("v6beam-chunk-aead-v1"))
-	subkey := make([]byte, chacha20poly1305.KeySize)
+	if cipherName == "" {
+		cipherName = CipherChaCha20
+	}
+
+	info := []byte("v6beam-chunk-aead-v1")
+	if cipherName == CipherAESGCM {
+		info = []byte("v6beam-chunk-aesgcm-v2")
+	}
+	r := hkdf.New(sha256.New, psk, salt, info)
+	subkey := make([]byte, 32)
 	if _, err := io.ReadFull(r, subkey); err != nil {
 		return nil, fmt.Errorf("hkdf derive: %w", err)
 	}
-	aead, err := chacha20poly1305.New(subkey)
-	if err != nil {
-		return nil, fmt.Errorf("chacha20poly1305 init: %w", err)
+
+	var (
+		aead       cipher.AEAD
+		cipherFlag byte
+		err        error
+	)
+	switch cipherName {
+	case CipherAESGCM:
+		blk, err := aes.NewCipher(subkey)
+		if err != nil {
+			return nil, fmt.Errorf("aes init: %w", err)
+		}
+		aead, err = cipher.NewGCM(blk)
+		if err != nil {
+			return nil, fmt.Errorf("aes-gcm init: %w", err)
+		}
+		cipherFlag = FlagCipherAESGCM
+	case CipherChaCha20:
+		aead, err = chacha20poly1305.New(subkey)
+		if err != nil {
+			return nil, fmt.Errorf("chacha20poly1305 init: %w", err)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported cipher: %q", cipherName)
 	}
 
 	lvl := zstd.SpeedDefault
@@ -62,10 +103,11 @@ func NewChunkCodec(psk []byte, salt []byte, zstdLevel int) (*ChunkCodec, error) 
 	}
 	saltCopy := append([]byte(nil), salt...)
 	return &ChunkCodec{
-		aead: aead,
-		salt: saltCopy,
-		enc:  enc,
-		dec:  dec,
+		aead:       aead,
+		cipherFlag: cipherFlag,
+		salt:       saltCopy,
+		enc:        enc,
+		dec:        dec,
 	}, nil
 }
 
@@ -79,7 +121,7 @@ func (c *ChunkCodec) Close() {
 }
 
 func (c *ChunkCodec) makeNonce(chunkIndex uint32) []byte {
-	nonce := make([]byte, chacha20poly1305.NonceSize)
+	nonce := make([]byte, 12)
 	copy(nonce[:8], c.salt[:8])
 	binary.BigEndian.PutUint32(nonce[8:12], chunkIndex)
 	return nonce
@@ -94,9 +136,9 @@ func makeAAD(transferID [16]byte, chunkIndex uint32, rawLen uint32, flags byte) 
 	return aad
 }
 
-// Seal optionally zstd-compresses plain and encrypts with ChaCha20-Poly1305.
-// If compression does not reduce size, raw bytes are encrypted directly with flags=0.
+// Seal optionally zstd-compresses plain and encrypts with the configured AEAD cipher.
 func (c *ChunkCodec) Seal(transferID [16]byte, chunkIndex uint32, plain []byte, enableZstd bool) (ciphertext []byte, flags byte, err error) {
+	flags = c.cipherFlag
 	payload := plain
 	if enableZstd && len(plain) > 64 {
 		comp := c.enc.EncodeAll(plain, make([]byte, 0, len(plain)))
@@ -111,8 +153,11 @@ func (c *ChunkCodec) Seal(transferID [16]byte, chunkIndex uint32, plain []byte, 
 	return ct, flags, nil
 }
 
-// Open decrypts with ChaCha20-Poly1305 and decompresses if FlagCompressed is set.
+// Open decrypts and decompresses if FlagCompressed is set.
 func (c *ChunkCodec) Open(transferID [16]byte, chunkIndex uint32, rawLen uint32, flags byte, ciphertext []byte) ([]byte, error) {
+	if (flags & FlagCipherAESGCM) != c.cipherFlag {
+		return nil, fmt.Errorf("chunk %d cipher flag mismatch", chunkIndex)
+	}
 	nonce := c.makeNonce(chunkIndex)
 	aad := makeAAD(transferID, chunkIndex, rawLen, flags)
 	payload, err := c.aead.Open(nil, nonce, ciphertext, aad)

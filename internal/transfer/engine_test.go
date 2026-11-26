@@ -225,3 +225,95 @@ func TestLoopbackQUICAndTCPTLSAndResume(t *testing.T) {
 		}
 	})
 }
+
+func TestPipelinedAESGCMPooledBatchAndIPv4DualStack(t *testing.T) {
+	keysDir := t.TempDir()
+	rootDir := t.TempDir()
+	outDir := t.TempDir()
+
+	if err := crypto.GenerateKeyBundle(keysDir, "127.0.0.1,::1,localhost"); err != nil {
+		t.Fatalf("GenerateKeyBundle: %v", err)
+	}
+	srvTLS, err := crypto.LoadServerTLS(
+		filepath.Join(keysDir, "server.crt"),
+		filepath.Join(keysDir, "server.key"),
+		filepath.Join(keysDir, "ca.crt"),
+	)
+	if err != nil {
+		t.Fatalf("LoadServerTLS: %v", err)
+	}
+	cliTLS, err := crypto.LoadClientTLS(
+		filepath.Join(keysDir, "client.crt"),
+		filepath.Join(keysDir, "client.key"),
+		filepath.Join(keysDir, "ca.crt"),
+		"v6beam-server",
+	)
+	if err != nil {
+		t.Fatalf("LoadClientTLS: %v", err)
+	}
+	psk, err := crypto.LoadPSK(filepath.Join(keysDir, "payload.psk"))
+	if err != nil {
+		t.Fatalf("LoadPSK: %v", err)
+	}
+
+	// Create 3 test files of varying sizes
+	files := map[string][]byte{
+		"batch_a.bin": make([]byte, 2*1024*1024+12345),
+		"batch_b.bin": make([]byte, 768*1024+77),
+		"batch_c.bin": make([]byte, 32*1024),
+	}
+	wants := make(map[string]string)
+	for name, buf := range files {
+		_, _ = rand.Read(buf)
+		if err := os.WriteFile(filepath.Join(rootDir, name), buf, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		sum := sha256.Sum256(buf)
+		wants[name] = hex.EncodeToString(sum[:])
+	}
+
+	// Pick free IPv4 loopback port to verify dual-stack IPv4 support
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp4: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	srv := NewServer(rootDir, psk, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() { _ = transport.ServeTCPTLS(ctx, addr, srvTLS.Clone(), srv.HandleStream) }()
+	time.Sleep(120 * time.Millisecond)
+
+	sess, err := transport.Dial(ctx, transport.ModeTCPTLS, addr, cliTLS.Clone())
+	if err != nil {
+		t.Fatalf("Dial IPv4 tcp-tls: %v", err)
+	}
+	defer sess.Close()
+
+	for _, name := range []string{"batch_a.bin", "batch_b.bin", "batch_c.bin"} {
+		dest := filepath.Join(outDir, name)
+		stats, err := Pull(ctx, PullOptions{
+			Transport:  transport.ModeTCPTLS,
+			Addr:       addr,
+			RemotePath: name,
+			OutPath:    dest,
+			Streams:    4,
+			Pipeline:   4,
+			ChunkSize:  256 * 1024,
+			EnableZstd: false,
+			Cipher:     crypto.CipherAESGCM,
+			PSK:        psk,
+			Session:    sess,
+		})
+		if err != nil {
+			t.Fatalf("Pull %s (pipelined aes-gcm over IPv4): %v", name, err)
+		}
+		if stats.FileSHA256 != wants[name] {
+			t.Fatalf("sha256 mismatch for %s: got %s want %s", name, stats.FileSHA256, wants[name])
+		}
+	}
+}
