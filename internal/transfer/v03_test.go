@@ -273,3 +273,98 @@ func TestPushReadOnlyGateAndResumablePush(t *testing.T) {
 		}
 	})
 }
+
+func TestPushBoundsValidationAndSyncPathSafety(t *testing.T) {
+	rootDir := t.TempDir()
+	psk := make([]byte, 32)
+	salt := make([]byte, 16)
+	var tid [16]byte
+	_, _ = rand.Read(psk)
+	_, _ = rand.Read(salt)
+	_, _ = rand.Read(tid[:])
+	tidHex := hex.EncodeToString(tid[:])
+	saltHex := hex.EncodeToString(salt[:])
+
+	srv := NewServer(rootDir, psk, true)
+	defer srv.Close()
+
+	// 1. handlePushManifest must reject mismatched NumChunks
+	badManifest := srv.handlePushManifest(&protocol.PushManifestReq{
+		RemotePath: "bounds.bin",
+		TransferID: tidHex,
+		SaltHex:    saltHex,
+		FileSize:   128 * 1024,
+		ChunkSize:  64 * 1024,
+		NumChunks:  99, // wrong, should be 2
+		FileSHA256: "00",
+	})
+	if badManifest.Error == "" {
+		t.Fatalf("expected num_chunks mismatch error")
+	}
+
+	// 2. Valid 2-chunk manifest, then send out-of-bounds chunk index (2) and oversized write
+	okManifest := srv.handlePushManifest(&protocol.PushManifestReq{
+		RemotePath: "bounds.bin",
+		TransferID: tidHex,
+		SaltHex:    saltHex,
+		FileSize:   100 * 1024,
+		ChunkSize:  64 * 1024,
+		NumChunks:  2,
+		FileSHA256: "00",
+		Cipher:     crypto.CipherAESGCM,
+	})
+	if okManifest.Error != "" {
+		t.Fatalf("unexpected manifest error: %s", okManifest.Error)
+	}
+
+	codec, err := crypto.NewChunkCodecWithCipher(psk, salt, 2, crypto.CipherAESGCM)
+	if err != nil {
+		t.Fatalf("NewChunkCodecWithCipher: %v", err)
+	}
+	defer codec.Close()
+
+	var cachedKey string
+	var cachedCodec *crypto.ChunkCodec
+	defer func() {
+		if cachedCodec != nil {
+			cachedCodec.Close()
+		}
+	}()
+
+	// Out-of-bounds chunk index 2 (valid indices are 0 and 1)
+	oobPlain := make([]byte, 1024)
+	oobHash := sha256.Sum256(oobPlain)
+	ctOOB, flOOB, _ := codec.Seal(tid, 2, oobPlain, false)
+	ackOOB := srv.handlePushChunk(&protocol.PushChunkHeader{TransferID: tidHex, ChunkIndex: 2}, &protocol.ChunkFrame{
+		ChunkIndex: 2,
+		RawLen:     uint32(len(oobPlain)),
+		Flags:      flOOB,
+		PlainHash:  oobHash,
+		Ciphertext: ctOOB,
+	}, &cachedKey, &cachedCodec)
+	if ackOOB.OK {
+		t.Fatalf("expected out-of-bounds chunk index 2 to be rejected")
+	}
+
+	// Oversized write on last chunk (chunk 1 starts at 64 KiB, file ends at 100 KiB, writing 64 KiB exceeds 100 KiB)
+	bigPlain := make([]byte, 64*1024)
+	bigHash := sha256.Sum256(bigPlain)
+	ctBig, flBig, _ := codec.Seal(tid, 1, bigPlain, false)
+	ackBig := srv.handlePushChunk(&protocol.PushChunkHeader{TransferID: tidHex, ChunkIndex: 1}, &protocol.ChunkFrame{
+		ChunkIndex: 1,
+		RawLen:     uint32(len(bigPlain)),
+		Flags:      flBig,
+		PlainHash:  bigHash,
+		Ciphertext: ctBig,
+	}, &cachedKey, &cachedCodec)
+	if ackBig.OK {
+		t.Fatalf("expected oversized chunk write beyond FileSize to be rejected")
+	}
+
+	// 3. Verify hasDotDotSegment blocks traversal patterns for Sync client guard
+	for _, bad := range []string{"../evil.bin", "a/../../b", `a\..\b`} {
+		if !hasDotDotSegment(bad) {
+			t.Fatalf("expected hasDotDotSegment(%q) == true", bad)
+		}
+	}
+}

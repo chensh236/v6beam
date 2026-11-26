@@ -27,6 +27,7 @@ const (
 	DefaultChunkSize = 4 * 1024 * 1024 // 4 MiB
 	MinChunkSize     = 64 * 1024       // 64 KiB
 	MaxChunkSize     = 16 * 1024 * 1024
+	pushIdleTTL      = 10 * time.Minute
 )
 
 // ResumeState tracks verified chunks on disk for crash-safe resumption.
@@ -88,16 +89,17 @@ type cachedFileMeta struct {
 }
 
 type activePush struct {
-	mu       sync.Mutex
-	destPath string
-	partPath string
-	metaPath string
-	state    *ResumeState
-	file     *os.File
-	salt     []byte
-	cipher   string
-	zstdLvl  int
-	tid      [16]byte
+	mu         sync.Mutex
+	destPath   string
+	partPath   string
+	metaPath   string
+	state      *ResumeState
+	file       *os.File
+	salt       []byte
+	cipher     string
+	zstdLvl    int
+	tid        [16]byte
+	lastActive time.Time
 }
 
 func (ap *activePush) closeFileLocked() {
@@ -545,6 +547,13 @@ func (s *Server) handlePushManifest(req *protocol.PushManifestReq) *protocol.Pus
 	if req.FileSize < 0 {
 		return &protocol.PushManifestResp{Error: "invalid file size"}
 	}
+	expectedChunks := uint32(0)
+	if req.FileSize > 0 {
+		expectedChunks = uint32((req.FileSize + req.ChunkSize - 1) / req.ChunkSize)
+	}
+	if req.NumChunks != expectedChunks {
+		return &protocol.PushManifestResp{Error: fmt.Sprintf("num_chunks mismatch: got %d want %d", req.NumChunks, expectedChunks)}
+	}
 	tidBytes, err := hex.DecodeString(req.TransferID)
 	if err != nil || len(tidBytes) != 16 {
 		return &protocol.PushManifestResp{Error: "invalid transfer id"}
@@ -587,26 +596,33 @@ func (s *Server) handlePushManifest(req *protocol.PushManifestReq) *protocol.Pus
 		zstdLvl = 2
 	}
 
+	now := time.Now()
 	ap := &activePush{
-		destPath: fullPath,
-		partPath: partPath,
-		metaPath: metaPath,
-		state:    st,
-		file:     f,
-		salt:     saltBytes,
-		cipher:   cipherName,
-		zstdLvl:  zstdLvl,
-		tid:      tid,
+		destPath:   fullPath,
+		partPath:   partPath,
+		metaPath:   metaPath,
+		state:      st,
+		file:       f,
+		salt:       saltBytes,
+		cipher:     cipherName,
+		zstdLvl:    zstdLvl,
+		tid:        tid,
+		lastActive: now,
 	}
 
 	s.pushMu.Lock()
-	// Close any stale session targeting the exact same destination path
+	// Reap abandoned push sessions (>10m idle) and replace any prior session for the same destPath.
+	// On-disk .part and .state.json remain intact for future resumption.
 	for oldID, oldAP := range s.pushState {
-		if oldAP.destPath == fullPath {
-			oldAP.mu.Lock()
+		oldAP.mu.Lock()
+		isStale := now.Sub(oldAP.lastActive) > pushIdleTTL
+		sameDest := oldAP.destPath == fullPath
+		if isStale || sameDest {
 			oldAP.closeFileLocked()
 			oldAP.mu.Unlock()
 			delete(s.pushState, oldID)
+		} else {
+			oldAP.mu.Unlock()
 		}
 	}
 	s.pushState[req.TransferID] = ap
@@ -643,6 +659,8 @@ func (s *Server) handlePushChunk(
 	if *cachedCodecKey != codecKey {
 		if *cachedCodec != nil {
 			(*cachedCodec).Close()
+			*cachedCodec = nil
+			*cachedCodecKey = ""
 		}
 		codec, err := crypto.NewChunkCodecWithCipher(s.PSK, ap.salt, ap.zstdLvl, ap.cipher)
 		if err != nil {
@@ -666,10 +684,17 @@ func (s *Server) handlePushChunk(
 	if ap.file == nil {
 		return &protocol.ChunkAck{ChunkIndex: hdr.ChunkIndex, OK: false, Error: "push session already closed"}
 	}
+	if hdr.ChunkIndex >= ap.state.NumChunks {
+		return &protocol.ChunkAck{ChunkIndex: hdr.ChunkIndex, OK: false, Error: "chunk index out of bounds"}
+	}
 	offset := int64(hdr.ChunkIndex) * ap.state.ChunkSize
+	if offset < 0 || offset+int64(len(plain)) > ap.state.FileSize {
+		return &protocol.ChunkAck{ChunkIndex: hdr.ChunkIndex, OK: false, Error: "chunk write exceeds declared file size"}
+	}
 	if _, err := ap.file.WriteAt(plain, offset); err != nil {
 		return &protocol.ChunkAck{ChunkIndex: hdr.ChunkIndex, OK: false, Error: err.Error()}
 	}
+	ap.lastActive = time.Now()
 	ap.state.Done[hdr.ChunkIndex] = hex.EncodeToString(gotHash[:])
 	if len(ap.state.Done)%4 == 0 || len(ap.state.Done) == int(ap.state.NumChunks) {
 		_ = saveStateAtomic(ap.metaPath, ap.state)
@@ -1369,21 +1394,36 @@ func Push(ctx context.Context, opts PushOptions) (*TransferStats, error) {
 		return nil, firstErr
 	}
 
-	// Finalize on server (full SHA-256 verification + atomic rename)
-	finStream, err := opts.Session.OpenStream(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("open finalize stream: %w", err)
-	}
-	if err := protocol.WriteJSONFrame(finStream, protocol.OpPushFinalize, &protocol.PushFinalizeReq{TransferID: tidHex}); err != nil {
-		transport.DiscardStream(finStream)
-		return nil, fmt.Errorf("send finalize: %w", err)
-	}
+	// Finalize on server (full SHA-256 verification + atomic rename, with 1 retry on stale pooled stream)
 	var finResp protocol.PushFinalizeResp
-	if _, err := protocol.ReadJSONFrame(finStream, &finResp); err != nil {
-		transport.DiscardStream(finStream)
-		return nil, fmt.Errorf("read finalize resp: %w", err)
+	maxFinAttempts := 1
+	if transport.IsPooled(opts.Session) {
+		maxFinAttempts = 2
 	}
-	_ = finStream.Close()
+	var finErr error
+	for attempt := 0; attempt < maxFinAttempts; attempt++ {
+		finStream, err := opts.Session.OpenStream(ctx)
+		if err != nil {
+			finErr = fmt.Errorf("open finalize stream: %w", err)
+			break
+		}
+		if err := protocol.WriteJSONFrame(finStream, protocol.OpPushFinalize, &protocol.PushFinalizeReq{TransferID: tidHex}); err != nil {
+			transport.DiscardStream(finStream)
+			finErr = fmt.Errorf("send finalize: %w", err)
+			continue
+		}
+		if _, err := protocol.ReadJSONFrame(finStream, &finResp); err != nil {
+			transport.DiscardStream(finStream)
+			finErr = fmt.Errorf("read finalize resp: %w", err)
+			continue
+		}
+		_ = finStream.Close()
+		finErr = nil
+		break
+	}
+	if finErr != nil {
+		return nil, finErr
+	}
 	if !finResp.OK {
 		return nil, fmt.Errorf("server push finalize failed: %s", finResp.Error)
 	}
@@ -1451,13 +1491,27 @@ func Sync(ctx context.Context, opts SyncOptions) (*SyncStats, error) {
 		FilesListed:  len(files),
 	}
 
+	absOutDir, err := filepath.Abs(opts.OutDir)
+	if err != nil {
+		return nil, fmt.Errorf("abs out-dir: %w", err)
+	}
 	for _, rf := range files {
+		if hasDotDotSegment(rf.Path) {
+			return nil, fmt.Errorf("unsafe remote path in list: %q", rf.Path)
+		}
 		relLocal := rf.Path
 		if opts.RemoteDir != "" && opts.RemoteDir != "." && opts.RemoteDir != "/" {
 			prefix := strings.Trim(filepath.ToSlash(opts.RemoteDir), "/") + "/"
 			relLocal = strings.TrimPrefix(relLocal, prefix)
 		}
-		localPath := filepath.Join(opts.OutDir, filepath.FromSlash(relLocal))
+		if hasDotDotSegment(relLocal) {
+			return nil, fmt.Errorf("unsafe local target path: %q", relLocal)
+		}
+		localPath := filepath.Join(absOutDir, filepath.FromSlash(relLocal))
+		absLocal, err := filepath.Abs(localPath)
+		if err != nil || !strings.HasPrefix(absLocal, absOutDir+string(os.PathSeparator)) {
+			return nil, fmt.Errorf("sync target escapes out-dir: %q", rf.Path)
+		}
 		baseName := filepath.Base(rf.Path)
 
 		forceRefresh := opts.AlwaysRefresh != nil && (opts.AlwaysRefresh[baseName] || opts.AlwaysRefresh[rf.Path])
