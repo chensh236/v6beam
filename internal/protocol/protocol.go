@@ -16,6 +16,9 @@ const (
 	OpRequestChunk byte = 12
 	OpChunkData    byte = 13
 	OpChunkAck     byte = 14
+	OpListFiles    byte = 15
+	OpPushChunk    byte = 16
+	OpPushFinalize byte = 17
 	OpError        byte = 255
 
 	MaxControlMsgBytes = 4 * 1024 * 1024
@@ -46,11 +49,45 @@ type PushManifestReq struct {
 	ChunkSize  int64  `json:"chunk_size"`
 	NumChunks  uint32 `json:"num_chunks"`
 	FileSHA256 string `json:"file_sha256"`
+	Cipher     string `json:"cipher,omitempty"`
+	ZstdLevel  int    `json:"zstd_level,omitempty"`
 }
 
 type PushManifestResp struct {
 	HaveChunks []uint32 `json:"have_chunks"`
 	Error      string   `json:"error,omitempty"`
+}
+
+type PushChunkHeader struct {
+	TransferID string `json:"transfer_id"`
+	ChunkIndex uint32 `json:"chunk_index"`
+}
+
+type PushFinalizeReq struct {
+	TransferID string `json:"transfer_id"`
+}
+
+type PushFinalizeResp struct {
+	OK         bool   `json:"ok"`
+	FileSHA256 string `json:"file_sha256,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+type ListFilesReq struct {
+	Dir       string   `json:"dir"`
+	Recursive bool     `json:"recursive"`
+	Suffixes  []string `json:"suffixes,omitempty"`
+}
+
+type RemoteFileInfo struct {
+	Path        string `json:"path"`
+	Size        int64  `json:"size"`
+	ModTimeUnix int64  `json:"mod_time_unix"`
+}
+
+type ListFilesResp struct {
+	Files []RemoteFileInfo `json:"files"`
+	Error string           `json:"error,omitempty"`
 }
 
 type ChunkRequest struct {
@@ -144,7 +181,6 @@ func ReadChunkFrame(r io.Reader) (*ChunkFrame, error) {
 		return nil, err
 	}
 	if hdr[0] == OpError {
-		// Read error length & message if server sent OpError
 		return nil, fmt.Errorf("remote peer sent error frame")
 	}
 	if hdr[0] != OpChunkData {

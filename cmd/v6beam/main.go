@@ -16,11 +16,12 @@ import (
 	"time"
 
 	"v6beam/internal/crypto"
+	"v6beam/internal/protocol"
 	"v6beam/internal/transfer"
 	"v6beam/internal/transport"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
@@ -37,6 +38,14 @@ func main() {
 		runPull(os.Args[2:])
 	case "pull-batch":
 		runPullBatch(os.Args[2:])
+	case "list":
+		runList(os.Args[2:])
+	case "sync":
+		runSync(os.Args[2:])
+	case "push":
+		runPush(os.Args[2:])
+	case "push-batch":
+		runPushBatch(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Printf("v6beam %s\n", version)
 	default:
@@ -50,11 +59,129 @@ func usage() {
 
 Usage:
   v6beam keygen     --out <dir> [--hosts "<ip_or_dns>,..."]
-  v6beam serve      --listen "[::]:51443" --root <dir> --keys <dir> [--transport both|quic|tcp-tls] [--port-hop] [--stealth]
-  v6beam pull       --addr "[<ip>]:51443" --remote <relpath> --out <file> --keys <dir> [options]
-  v6beam pull-batch --addr "[<ip>]:51443" --remotes "f1,f2,..." --out-dir <dir> --keys <dir> [options]
+  v6beam serve      --listen "[::]:51443" --root <dir> --keys <dir> [--transport both|quic|tcp-tls] [--port-hop] [--stealth] [--allow-push]
+  v6beam pull       --addr "[<ip>]:51443" [--fallback-addr "<ip>:51443"] --remote <relpath> --out <file> --keys <dir> [options]
+  v6beam pull-batch --addr "[<ip>]:51443" [--fallback-addr "<ip>:51443"] --remotes "f1,f2,..." --out-dir <dir> --keys <dir> [options]
+  v6beam list       --addr "[<ip>]:51443" [--fallback-addr "<ip>:51443"] [--remote-dir <dir>] [--suffixes ".zst,.json"] --keys <dir>
+  v6beam sync       --addr "[<ip>]:51443" [--fallback-addr "<ip>:51443"] [--remote-dir <dir>] --out-dir <dir> --keys <dir> [options]
+  v6beam push       --addr "[<ip>]:51443" [--fallback-addr "<ip>:51443"] --file <local> --remote <relpath> --keys <dir> [options]
+  v6beam push-batch --addr "[<ip>]:51443" [--fallback-addr "<ip>:51443"] --files "l1,l2,..." [--remote-dir <dir>] --keys <dir> [options]
   v6beam version
 `, version)
+}
+
+type dialCandidate struct {
+	addr       string
+	isFallback bool
+}
+
+func buildCandidates(primary, fallbackCSV string, portHop bool, psk []byte, hopBase, hopSpan, hopInterval int) ([]dialCandidate, error) {
+	type baseEntry struct {
+		addr       string
+		isFallback bool
+	}
+	bases := []baseEntry{{addr: strings.TrimSpace(primary), isFallback: false}}
+	for _, fb := range strings.Split(fallbackCSV, ",") {
+		fb = strings.TrimSpace(fb)
+		if fb != "" && fb != bases[0].addr {
+			bases = append(bases, baseEntry{addr: fb, isFallback: true})
+		}
+	}
+
+	var out []dialCandidate
+	now := time.Now()
+	for _, b := range bases {
+		if !portHop {
+			out = append(out, dialCandidate{addr: b.addr, isFallback: b.isFallback})
+			continue
+		}
+		curP, prevP := transport.DeriveHopPorts(psk, hopBase, hopSpan, hopInterval, now)
+		a1, err1 := transport.ReplaceHostPort(b.addr, curP)
+		a2, err2 := transport.ReplaceHostPort(b.addr, prevP)
+		if err1 != nil || err2 != nil {
+			return nil, fmt.Errorf("port-hop addr error for %s: %v %v", b.addr, err1, err2)
+		}
+		out = append(out, dialCandidate{addr: a1, isFallback: b.isFallback})
+		if a2 != a1 {
+			out = append(out, dialCandidate{addr: a2, isFallback: b.isFallback})
+		}
+	}
+	return out, nil
+}
+
+// connectWithFailover dials the primary address (and port-hop slots) and automatically
+// fails over to --fallback-addr (e.g. direct IPv4) if the primary path is unreachable.
+func connectWithFailover(
+	ctx context.Context,
+	mode string,
+	candidates []dialCandidate,
+	stealth bool,
+	psk []byte,
+	tlsConf *tls.Config,
+	poolCap int,
+	dialTimeout time.Duration,
+) (*transport.PooledSession, string, bool, error) {
+	if dialTimeout <= 0 {
+		dialTimeout = 5 * time.Second
+	}
+	var lastErr error
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return nil, "", false, ctx.Err()
+		}
+		if stealth && mode == transport.ModeQUIC {
+			if err := transport.SendSPAKnock(cand.addr, psk, 2); err != nil {
+				lastErr = fmt.Errorf("spa knock %s: %w", cand.addr, err)
+				continue
+			}
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		rawSess, err := transport.Dial(dialCtx, mode, cand.addr, tlsConf)
+		if err != nil {
+			cancel()
+			lastErr = fmt.Errorf("dial %s (%s): %w", cand.addr, mode, err)
+			continue
+		}
+		probe, err := rawSess.OpenStream(dialCtx)
+		cancel()
+		if err != nil {
+			_ = rawSess.Close()
+			lastErr = fmt.Errorf("probe %s (%s): %w", cand.addr, mode, err)
+			continue
+		}
+		ps := transport.NewPooledSession(rawSess, poolCap)
+		ps.PutWarm(probe)
+		return ps, cand.addr, cand.isFallback, nil
+	}
+	return nil, "", false, lastErr
+}
+
+func loadClientCreds(keysDir, serverName string) (*tls.Config, []byte) {
+	tlsConf, err := crypto.LoadClientTLS(
+		filepath.Join(keysDir, "client.crt"),
+		filepath.Join(keysDir, "client.key"),
+		filepath.Join(keysDir, "ca.crt"),
+		serverName,
+	)
+	if err != nil {
+		log.Fatalf("load client tls: %v", err)
+	}
+	psk, err := crypto.LoadPSK(filepath.Join(keysDir, "payload.psk"))
+	if err != nil {
+		log.Fatalf("load psk: %v", err)
+	}
+	return tlsConf, psk
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func runKeygen(args []string) {
@@ -71,7 +198,7 @@ func runKeygen(args []string) {
 
 func runServe(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	listen := fs.String("listen", "[::]:51443", "IPv6 listen address")
+	listen := fs.String("listen", "[::]:51443", "IPv6/dual-stack listen address")
 	root := fs.String("root", ".", "root directory to serve files from")
 	keysDir := fs.String("keys", "./keys", "directory containing ca.crt, server.crt, server.key, payload.psk")
 	mode := fs.String("transport", transport.ModeBoth, "transport mode: quic, tcp-tls, or both")
@@ -102,6 +229,8 @@ func runServe(args []string) {
 	}
 
 	srv := transfer.NewServer(*root, psk, *allowPush)
+	defer srv.Close()
+
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
@@ -116,13 +245,13 @@ func runServe(args []string) {
 
 	errCh := make(chan error, 2)
 	if *mode == transport.ModeQUIC || *mode == transport.ModeBoth {
-		log.Printf("listening on udp6 %s (QUIC + mTLS 1.3, stealth=%v)", *listen, *stealth)
+		log.Printf("listening on udp %s (QUIC + mTLS 1.3, stealth=%v, allow_push=%v)", *listen, *stealth, *allowPush)
 		go func() {
 			errCh <- transport.ServeQUICWithOptions(ctx, *listen, tlsConf.Clone(), stealthPSK, srv.HandleStream)
 		}()
 	}
 	if *mode == transport.ModeTCPTLS || *mode == transport.ModeBoth {
-		log.Printf("listening on tcp6 %s (Multi-stream TCP-TLS 1.3)", *listen)
+		log.Printf("listening on tcp %s (Multi-stream TCP-TLS 1.3, allow_push=%v)", *listen, *allowPush)
 		go func() {
 			errCh <- transport.ServeTCPTLS(ctx, *listen, tlsConf.Clone(), srv.HandleStream)
 		}()
@@ -138,8 +267,6 @@ func runServe(args []string) {
 	}
 }
 
-// servePortHopLoop dynamically rotates IPv6 listeners across (current, previous)
-// deterministic time-slot ports so long-running daemons never stall on window boundaries.
 func servePortHopLoop(
 	ctx context.Context,
 	baseListen, mode string,
@@ -159,7 +286,6 @@ func servePortHopLoop(
 		now := time.Now()
 		curP, prevP := transport.DeriveHopPorts(psk, hopBase, hopSpan, hopInterval, now)
 		want := map[int]bool{curP: true, prevP: true}
-		// Pre-open next slot 30s ahead of boundary to eliminate boundary blind windows.
 		rem := int64(hopInterval) - (now.UTC().Unix() % int64(hopInterval))
 		if rem <= 30 {
 			nextP, _ := transport.DeriveHopPorts(psk, hopBase, hopSpan, hopInterval, now.Add(time.Duration(rem+1)*time.Second))
@@ -221,7 +347,9 @@ func servePortHopLoop(
 
 func runPull(args []string) {
 	fs := flag.NewFlagSet("pull", flag.ExitOnError)
-	addr := fs.String("addr", "[::1]:51443", "target IPv6 server address")
+	addr := fs.String("addr", "[::1]:51443", "primary target server address")
+	fallbackAddr := fs.String("fallback-addr", "", "optional comma-separated fallback addresses (e.g. IPv4)")
+	dialTimeout := fs.Duration("dial-timeout", 5*time.Second, "per-candidate dial/probe timeout")
 	remote := fs.String("remote", "", "remote file path relative to server root")
 	out := fs.String("out", "", "local output file path")
 	keysDir := fs.String("keys", "./keys", "directory containing ca.crt, client.crt, client.key, payload.psk")
@@ -244,97 +372,54 @@ func runPull(args []string) {
 	if *remote == "" || *out == "" {
 		log.Fatalf("--remote and --out are required")
 	}
-
-	tlsConf, err := crypto.LoadClientTLS(
-		filepath.Join(*keysDir, "client.crt"),
-		filepath.Join(*keysDir, "client.key"),
-		filepath.Join(*keysDir, "ca.crt"),
-		*serverName,
-	)
+	tlsConf, psk := loadClientCreds(*keysDir, *serverName)
+	cands, err := buildCandidates(*addr, *fallbackAddr, *portHop, psk, *hopBase, *hopSpan, *hopInterval)
 	if err != nil {
-		log.Fatalf("load client tls: %v", err)
-	}
-	psk, err := crypto.LoadPSK(filepath.Join(*keysDir, "payload.psk"))
-	if err != nil {
-		log.Fatalf("load psk: %v", err)
-	}
-
-	candidateAddrs := []string{*addr}
-	if *portHop {
-		curP, prevP := transport.DeriveHopPorts(psk, *hopBase, *hopSpan, *hopInterval, time.Now())
-		a1, err1 := transport.ReplaceHostPort(*addr, curP)
-		a2, err2 := transport.ReplaceHostPort(*addr, prevP)
-		if err1 != nil || err2 != nil {
-			log.Fatalf("port-hop addr error: %v %v", err1, err2)
-		}
-		candidateAddrs = []string{a1}
-		if a2 != a1 {
-			candidateAddrs = append(candidateAddrs, a2)
-		}
+		log.Fatalf("%v", err)
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	var (
-		stats    *transfer.TransferStats
-		lastErr  error
-		usedAddr string
-	)
-	for _, targetAddr := range candidateAddrs {
-		if *stealth && *mode == transport.ModeQUIC {
-			if err := transport.SendSPAKnock(targetAddr, psk, 2); err != nil {
-				lastErr = fmt.Errorf("spa knock %s: %w", targetAddr, err)
-				continue
-			}
-		}
-		sess, err := transport.Dial(ctx, *mode, targetAddr, tlsConf)
-		if err != nil {
-			lastErr = fmt.Errorf("dial %s (%s): %w", targetAddr, *mode, err)
-			continue
-		}
-		st, err := transfer.Pull(ctx, transfer.PullOptions{
-			Transport:  *mode,
-			Addr:       targetAddr,
-			RemotePath: *remote,
-			OutPath:    *out,
-			Streams:    *streams,
-			Pipeline:   *pipeline,
-			ChunkSize:  *chunkSize,
-			ZstdLevel:  *zstdLevel,
-			EnableZstd: !*noZstd,
-			Cipher:     *cipherName,
-			PSK:        psk,
-			Session:    sess,
-		})
-		_ = sess.Close()
-		if err == nil {
-			stats = st
-			usedAddr = targetAddr
-			break
-		}
-		lastErr = err
+	pooled, activeAddr, usedFallback, err := connectWithFailover(ctx, *mode, cands, *stealth, psk, tlsConf, *streams+4, *dialTimeout)
+	if err != nil {
+		log.Fatalf("pull connect failed: %v", err)
 	}
-	if stats == nil {
-		log.Fatalf("pull failed: %v", lastErr)
+	defer pooled.Close()
+
+	stats, err := transfer.Pull(ctx, transfer.PullOptions{
+		Transport:  *mode,
+		Addr:       activeAddr,
+		RemotePath: *remote,
+		OutPath:    *out,
+		Streams:    *streams,
+		Pipeline:   *pipeline,
+		ChunkSize:  *chunkSize,
+		ZstdLevel:  *zstdLevel,
+		EnableZstd: !*noZstd,
+		Cipher:     *cipherName,
+		PSK:        psk,
+		Session:    pooled,
+	})
+	if err != nil {
+		log.Fatalf("pull failed: %v", err)
 	}
-	_ = usedAddr
 
 	if *jsonOut {
 		b, _ := json.MarshalIndent(stats, "", "  ")
 		fmt.Println(string(b))
 		return
 	}
-	fmt.Printf("OK transport=%s streams=%d size=%d wire=%d chunks=%d(resumed=%d) time=%.3fs speed=%.2f MiB/s sha256=%s\n",
-		stats.Transport, stats.Streams, stats.FileSize, stats.WireBytes,
+	fmt.Printf("OK transport=%s fallback=%v streams=%d size=%d wire=%d chunks=%d(resumed=%d) time=%.3fs speed=%.2f MiB/s sha256=%s\n",
+		stats.Transport, usedFallback, stats.Streams, stats.FileSize, stats.WireBytes,
 		stats.ChunksTotal, stats.ChunksResumed, stats.DurationSec, stats.ThroughputMBps, stats.FileSHA256[:16])
 }
 
-// runPullBatch reuses a single warm persistent stream pool across multiple remote files,
-// eliminating repeated TCP+TLS handshakes and BBR slow-start on small/medium batches.
 func runPullBatch(args []string) {
 	fs := flag.NewFlagSet("pull-batch", flag.ExitOnError)
-	addr := fs.String("addr", "[::1]:51443", "target server address")
+	addr := fs.String("addr", "[::1]:51443", "primary target server address")
+	fallbackAddr := fs.String("fallback-addr", "", "optional comma-separated fallback addresses (e.g. IPv4)")
+	dialTimeout := fs.Duration("dial-timeout", 5*time.Second, "per-candidate dial/probe timeout")
 	remotes := fs.String("remotes", "", "comma-separated remote file paths relative to server root")
 	outDir := fs.String("out-dir", ".", "local output directory")
 	keysDir := fs.String("keys", "./keys", "directory containing ca.crt, client.crt, client.key, payload.psk")
@@ -354,81 +439,22 @@ func runPullBatch(args []string) {
 	jsonOut := fs.Bool("json", false, "output batch stats as JSON")
 	_ = fs.Parse(args)
 
-	var fileList []string
-	for _, r := range strings.Split(*remotes, ",") {
-		r = strings.TrimSpace(r)
-		if r != "" {
-			fileList = append(fileList, r)
-		}
-	}
+	fileList := splitCSV(*remotes)
 	if len(fileList) == 0 {
 		log.Fatalf("--remotes requires at least one file")
 	}
-
-	tlsConf, err := crypto.LoadClientTLS(
-		filepath.Join(*keysDir, "client.crt"),
-		filepath.Join(*keysDir, "client.key"),
-		filepath.Join(*keysDir, "ca.crt"),
-		*serverName,
-	)
+	tlsConf, psk := loadClientCreds(*keysDir, *serverName)
+	cands, err := buildCandidates(*addr, *fallbackAddr, *portHop, psk, *hopBase, *hopSpan, *hopInterval)
 	if err != nil {
-		log.Fatalf("load client tls: %v", err)
-	}
-	psk, err := crypto.LoadPSK(filepath.Join(*keysDir, "payload.psk"))
-	if err != nil {
-		log.Fatalf("load psk: %v", err)
-	}
-
-	candidateAddrs := []string{*addr}
-	if *portHop {
-		curP, prevP := transport.DeriveHopPorts(psk, *hopBase, *hopSpan, *hopInterval, time.Now())
-		a1, err1 := transport.ReplaceHostPort(*addr, curP)
-		a2, err2 := transport.ReplaceHostPort(*addr, prevP)
-		if err1 != nil || err2 != nil {
-			log.Fatalf("port-hop addr error: %v %v", err1, err2)
-		}
-		candidateAddrs = []string{a1}
-		if a2 != a1 {
-			candidateAddrs = append(candidateAddrs, a2)
-		}
+		log.Fatalf("%v", err)
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	var (
-		pooled     *transport.PooledSession
-		activeAddr string
-		dialErr    error
-	)
-	for _, cand := range candidateAddrs {
-		if *stealth && *mode == transport.ModeQUIC {
-			if err := transport.SendSPAKnock(cand, psk, 2); err != nil {
-				dialErr = err
-				continue
-			}
-		}
-		rawSess, err := transport.Dial(ctx, *mode, cand, tlsConf)
-		if err != nil {
-			dialErr = err
-			continue
-		}
-		// Probe connectivity with one stream before committing to this port candidate
-		probe, err := rawSess.OpenStream(ctx)
-		if err != nil {
-			_ = rawSess.Close()
-			dialErr = err
-			continue
-		}
-		ps := transport.NewPooledSession(rawSess, *streams+4)
-		// Put warm probe stream directly into pool to save 1 TLS handshake.
-		ps.PutWarm(probe)
-		pooled = ps
-		activeAddr = cand
-		break
-	}
-	if pooled == nil {
-		log.Fatalf("pull-batch connect failed: %v", dialErr)
+	pooled, activeAddr, usedFallback, err := connectWithFailover(ctx, *mode, cands, *stealth, psk, tlsConf, *streams+4, *dialTimeout)
+	if err != nil {
+		log.Fatalf("pull-batch connect failed: %v", err)
 	}
 	defer pooled.Close()
 
@@ -467,6 +493,7 @@ func runPullBatch(args []string) {
 	if *jsonOut {
 		b, _ := json.MarshalIndent(map[string]any{
 			"ok":              true,
+			"used_fallback":   usedFallback,
 			"files":           len(results),
 			"total_bytes":     totalBytes,
 			"duration_sec":    dur,
@@ -476,6 +503,303 @@ func runPullBatch(args []string) {
 		fmt.Println(string(b))
 		return
 	}
-	fmt.Printf("BATCH_OK files=%d transport=%s streams=%d pipeline=%d cipher=%s total_bytes=%d time=%.3fs speed=%.2f MiB/s\n",
-		len(results), *mode, *streams, *pipeline, *cipherName, totalBytes, dur, mbps)
+	fmt.Printf("BATCH_OK files=%d transport=%s fallback=%v streams=%d pipeline=%d cipher=%s total_bytes=%d time=%.3fs speed=%.2f MiB/s\n",
+		len(results), *mode, usedFallback, *streams, *pipeline, *cipherName, totalBytes, dur, mbps)
+}
+
+func runList(args []string) {
+	fs := flag.NewFlagSet("list", flag.ExitOnError)
+	addr := fs.String("addr", "[::1]:51443", "primary target server address")
+	fallbackAddr := fs.String("fallback-addr", "", "optional comma-separated fallback addresses")
+	dialTimeout := fs.Duration("dial-timeout", 5*time.Second, "per-candidate dial/probe timeout")
+	remoteDir := fs.String("remote-dir", "", "remote directory relative to server root")
+	recursive := fs.Bool("recursive", false, "list subdirectories recursively")
+	suffixes := fs.String("suffixes", "", "optional comma-separated filename suffixes (e.g. .zst,.json)")
+	keysDir := fs.String("keys", "./keys", "directory containing ca.crt, client.crt, client.key, payload.psk")
+	mode := fs.String("transport", transport.ModeTCPTLS, "transport mode: tcp-tls or quic")
+	serverName := fs.String("server-name", "v6beam-server", "TLS server name")
+	stealth := fs.Bool("stealth", false, "send SPA knock before dialing stealth QUIC server")
+	portHop := fs.Bool("port-hop", false, "derive deterministic time-window target port from payload.psk")
+	hopBase := fs.Int("hop-base", transport.DefaultHopBase, "port-hop base port")
+	hopSpan := fs.Int("hop-span", transport.DefaultHopSpan, "port-hop port range span")
+	hopInterval := fs.Int("hop-interval", transport.DefaultHopInterval, "port-hop window interval seconds")
+	jsonOut := fs.Bool("json", false, "output file list as JSON")
+	_ = fs.Parse(args)
+
+	tlsConf, psk := loadClientCreds(*keysDir, *serverName)
+	cands, err := buildCandidates(*addr, *fallbackAddr, *portHop, psk, *hopBase, *hopSpan, *hopInterval)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	pooled, _, _, err := connectWithFailover(ctx, *mode, cands, *stealth, psk, tlsConf, 4, *dialTimeout)
+	if err != nil {
+		log.Fatalf("list connect failed: %v", err)
+	}
+	defer pooled.Close()
+
+	files, err := transfer.ListFiles(ctx, pooled, &protocol.ListFilesReq{
+		Dir:       *remoteDir,
+		Recursive: *recursive,
+		Suffixes:  splitCSV(*suffixes),
+	})
+	if err != nil {
+		log.Fatalf("list failed: %v", err)
+	}
+
+	if *jsonOut {
+		b, _ := json.MarshalIndent(files, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	for _, f := range files {
+		fmt.Printf("%12d  %d  %s\n", f.Size, f.ModTimeUnix, f.Path)
+	}
+}
+
+func runSync(args []string) {
+	fs := flag.NewFlagSet("sync", flag.ExitOnError)
+	addr := fs.String("addr", "[::1]:51443", "primary target server address")
+	fallbackAddr := fs.String("fallback-addr", "", "optional comma-separated fallback addresses")
+	dialTimeout := fs.Duration("dial-timeout", 5*time.Second, "per-candidate dial/probe timeout")
+	remoteDir := fs.String("remote-dir", "", "remote directory relative to server root")
+	outDir := fs.String("out-dir", ".", "local destination directory")
+	recursive := fs.Bool("recursive", false, "sync subdirectories recursively")
+	suffixes := fs.String("suffixes", "", "optional comma-separated filename suffixes (e.g. .zst,.gz,.json)")
+	alwaysRefresh := fs.String("always-refresh", "", "comma-separated filenames to always re-pull even if size matches")
+	keysDir := fs.String("keys", "./keys", "directory containing ca.crt, client.crt, client.key, payload.psk")
+	mode := fs.String("transport", transport.ModeTCPTLS, "transport mode: tcp-tls or quic")
+	streams := fs.Int("streams", 8, "number of parallel streams in warm pool")
+	pipeline := fs.Int("pipeline", 4, "in-flight pipelined chunks per stream")
+	cipherName := fs.String("cipher", crypto.CipherAESGCM, "payload AEAD cipher: aes-gcm or chacha20")
+	chunkSize := fs.Int64("chunk-size", 1024*1024, "chunk size in bytes")
+	zstdLevel := fs.Int("zstd-level", 2, "zstd compression level")
+	noZstd := fs.Bool("no-zstd", true, "disable zstd payload compression")
+	serverName := fs.String("server-name", "v6beam-server", "TLS server name")
+	stealth := fs.Bool("stealth", false, "send SPA knock before dialing stealth QUIC server")
+	portHop := fs.Bool("port-hop", false, "derive deterministic time-window target port from payload.psk")
+	hopBase := fs.Int("hop-base", transport.DefaultHopBase, "port-hop base port")
+	hopSpan := fs.Int("hop-span", transport.DefaultHopSpan, "port-hop port range span")
+	hopInterval := fs.Int("hop-interval", transport.DefaultHopInterval, "port-hop window interval seconds")
+	jsonOut := fs.Bool("json", false, "output sync stats as JSON")
+	_ = fs.Parse(args)
+
+	tlsConf, psk := loadClientCreds(*keysDir, *serverName)
+	cands, err := buildCandidates(*addr, *fallbackAddr, *portHop, psk, *hopBase, *hopSpan, *hopInterval)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	pooled, activeAddr, usedFallback, err := connectWithFailover(ctx, *mode, cands, *stealth, psk, tlsConf, *streams+4, *dialTimeout)
+	if err != nil {
+		log.Fatalf("sync connect failed: %v", err)
+	}
+	defer pooled.Close()
+
+	refreshMap := make(map[string]bool)
+	for _, name := range splitCSV(*alwaysRefresh) {
+		refreshMap[name] = true
+	}
+
+	stats, err := transfer.Sync(ctx, transfer.SyncOptions{
+		Transport:     *mode,
+		Addr:          activeAddr,
+		UsedFallback:  usedFallback,
+		RemoteDir:     *remoteDir,
+		OutDir:        *outDir,
+		Recursive:     *recursive,
+		Suffixes:      splitCSV(*suffixes),
+		AlwaysRefresh: refreshMap,
+		Streams:       *streams,
+		Pipeline:      *pipeline,
+		ChunkSize:     *chunkSize,
+		ZstdLevel:     *zstdLevel,
+		EnableZstd:    !*noZstd,
+		Cipher:        *cipherName,
+		PSK:           psk,
+		Session:       pooled,
+	})
+	if err != nil {
+		log.Fatalf("sync failed: %v", err)
+	}
+
+	if *jsonOut {
+		b, _ := json.MarshalIndent(stats, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	fmt.Printf("SYNC_OK transport=%s fallback=%v listed=%d synced=%d skipped=%d total_bytes=%d time=%.3fs speed=%.2f MiB/s\n",
+		stats.Transport, stats.UsedFallback, stats.FilesListed, stats.FilesSynced, stats.FilesSkipped,
+		stats.TotalBytes, stats.DurationSec, stats.ThroughputMBps)
+}
+
+func runPush(args []string) {
+	fs := flag.NewFlagSet("push", flag.ExitOnError)
+	addr := fs.String("addr", "[::1]:51443", "primary target server address")
+	fallbackAddr := fs.String("fallback-addr", "", "optional comma-separated fallback addresses")
+	dialTimeout := fs.Duration("dial-timeout", 5*time.Second, "per-candidate dial/probe timeout")
+	localFile := fs.String("file", "", "local file path to upload")
+	remote := fs.String("remote", "", "destination path relative to server root")
+	keysDir := fs.String("keys", "./keys", "directory containing ca.crt, client.crt, client.key, payload.psk")
+	mode := fs.String("transport", transport.ModeTCPTLS, "transport mode: tcp-tls or quic")
+	streams := fs.Int("streams", 8, "number of parallel streams")
+	pipeline := fs.Int("pipeline", 4, "in-flight pipelined chunks per stream")
+	cipherName := fs.String("cipher", crypto.CipherAESGCM, "payload AEAD cipher: aes-gcm or chacha20")
+	chunkSize := fs.Int64("chunk-size", transfer.DefaultChunkSize, "chunk size in bytes (64KiB..16MiB)")
+	zstdLevel := fs.Int("zstd-level", 2, "zstd compression level")
+	noZstd := fs.Bool("no-zstd", false, "disable zstd payload compression")
+	serverName := fs.String("server-name", "v6beam-server", "TLS server name")
+	stealth := fs.Bool("stealth", false, "send SPA knock before dialing stealth QUIC server")
+	portHop := fs.Bool("port-hop", false, "derive deterministic time-window target port from payload.psk")
+	hopBase := fs.Int("hop-base", transport.DefaultHopBase, "port-hop base port")
+	hopSpan := fs.Int("hop-span", transport.DefaultHopSpan, "port-hop port range span")
+	hopInterval := fs.Int("hop-interval", transport.DefaultHopInterval, "port-hop window interval seconds")
+	jsonOut := fs.Bool("json", false, "output stats as JSON")
+	_ = fs.Parse(args)
+
+	if *localFile == "" || *remote == "" {
+		log.Fatalf("--file and --remote are required")
+	}
+	tlsConf, psk := loadClientCreds(*keysDir, *serverName)
+	cands, err := buildCandidates(*addr, *fallbackAddr, *portHop, psk, *hopBase, *hopSpan, *hopInterval)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	pooled, activeAddr, usedFallback, err := connectWithFailover(ctx, *mode, cands, *stealth, psk, tlsConf, *streams+4, *dialTimeout)
+	if err != nil {
+		log.Fatalf("push connect failed: %v", err)
+	}
+	defer pooled.Close()
+
+	stats, err := transfer.Push(ctx, transfer.PushOptions{
+		Transport:  *mode,
+		Addr:       activeAddr,
+		LocalPath:  *localFile,
+		RemotePath: *remote,
+		Streams:    *streams,
+		Pipeline:   *pipeline,
+		ChunkSize:  *chunkSize,
+		ZstdLevel:  *zstdLevel,
+		EnableZstd: !*noZstd,
+		Cipher:     *cipherName,
+		PSK:        psk,
+		Session:    pooled,
+	})
+	if err != nil {
+		log.Fatalf("push failed: %v", err)
+	}
+
+	if *jsonOut {
+		b, _ := json.MarshalIndent(stats, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	fmt.Printf("PUSH_OK transport=%s fallback=%v streams=%d size=%d wire=%d chunks=%d(resumed=%d) time=%.3fs speed=%.2f MiB/s sha256=%s\n",
+		stats.Transport, usedFallback, stats.Streams, stats.FileSize, stats.WireBytes,
+		stats.ChunksTotal, stats.ChunksResumed, stats.DurationSec, stats.ThroughputMBps, stats.FileSHA256[:16])
+}
+
+func runPushBatch(args []string) {
+	fs := flag.NewFlagSet("push-batch", flag.ExitOnError)
+	addr := fs.String("addr", "[::1]:51443", "primary target server address")
+	fallbackAddr := fs.String("fallback-addr", "", "optional comma-separated fallback addresses")
+	dialTimeout := fs.Duration("dial-timeout", 5*time.Second, "per-candidate dial/probe timeout")
+	filesCSV := fs.String("files", "", "comma-separated local file paths to upload")
+	remoteDir := fs.String("remote-dir", "", "optional remote destination directory relative to server root")
+	keysDir := fs.String("keys", "./keys", "directory containing ca.crt, client.crt, client.key, payload.psk")
+	mode := fs.String("transport", transport.ModeTCPTLS, "transport mode: tcp-tls or quic")
+	streams := fs.Int("streams", 8, "number of parallel streams in warm pool")
+	pipeline := fs.Int("pipeline", 4, "in-flight pipelined chunks per stream")
+	cipherName := fs.String("cipher", crypto.CipherAESGCM, "payload AEAD cipher: aes-gcm or chacha20")
+	chunkSize := fs.Int64("chunk-size", 1024*1024, "chunk size in bytes")
+	zstdLevel := fs.Int("zstd-level", 2, "zstd compression level")
+	noZstd := fs.Bool("no-zstd", true, "disable zstd payload compression")
+	serverName := fs.String("server-name", "v6beam-server", "TLS server name")
+	stealth := fs.Bool("stealth", false, "send SPA knock before dialing stealth QUIC server")
+	portHop := fs.Bool("port-hop", false, "derive deterministic time-window target port from payload.psk")
+	hopBase := fs.Int("hop-base", transport.DefaultHopBase, "port-hop base port")
+	hopSpan := fs.Int("hop-span", transport.DefaultHopSpan, "port-hop port range span")
+	hopInterval := fs.Int("hop-interval", transport.DefaultHopInterval, "port-hop window interval seconds")
+	jsonOut := fs.Bool("json", false, "output batch stats as JSON")
+	_ = fs.Parse(args)
+
+	localFiles := splitCSV(*filesCSV)
+	if len(localFiles) == 0 {
+		log.Fatalf("--files requires at least one file")
+	}
+	tlsConf, psk := loadClientCreds(*keysDir, *serverName)
+	cands, err := buildCandidates(*addr, *fallbackAddr, *portHop, psk, *hopBase, *hopSpan, *hopInterval)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	pooled, activeAddr, usedFallback, err := connectWithFailover(ctx, *mode, cands, *stealth, psk, tlsConf, *streams+4, *dialTimeout)
+	if err != nil {
+		log.Fatalf("push-batch connect failed: %v", err)
+	}
+	defer pooled.Close()
+
+	tStart := time.Now()
+	var (
+		totalBytes int64
+		results    []*transfer.TransferStats
+	)
+	for _, lf := range localFiles {
+		rem := filepath.Base(lf)
+		if *remoteDir != "" && *remoteDir != "." {
+			rem = filepath.ToSlash(filepath.Join(*remoteDir, rem))
+		}
+		st, err := transfer.Push(ctx, transfer.PushOptions{
+			Transport:  *mode,
+			Addr:       activeAddr,
+			LocalPath:  lf,
+			RemotePath: rem,
+			Streams:    *streams,
+			Pipeline:   *pipeline,
+			ChunkSize:  *chunkSize,
+			ZstdLevel:  *zstdLevel,
+			EnableZstd: !*noZstd,
+			Cipher:     *cipherName,
+			PSK:        psk,
+			Session:    pooled,
+		})
+		if err != nil {
+			log.Fatalf("push-batch failed on %s: %v", lf, err)
+		}
+		totalBytes += st.FileSize
+		results = append(results, st)
+	}
+	dur := time.Since(tStart).Seconds()
+	mbps := 0.0
+	if dur > 0 {
+		mbps = (float64(totalBytes) / (1024.0 * 1024.0)) / dur
+	}
+	if *jsonOut {
+		b, _ := json.MarshalIndent(map[string]any{
+			"ok":              true,
+			"used_fallback":   usedFallback,
+			"files":           len(results),
+			"total_bytes":     totalBytes,
+			"duration_sec":    dur,
+			"throughput_mbps": mbps,
+			"items":           results,
+		}, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	fmt.Printf("PUSH_BATCH_OK files=%d transport=%s fallback=%v streams=%d pipeline=%d cipher=%s total_bytes=%d time=%.3fs speed=%.2f MiB/s\n",
+		len(results), *mode, usedFallback, *streams, *pipeline, *cipherName, totalBytes, dur, mbps)
 }
