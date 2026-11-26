@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+keys/
+bin/
+dist/
+*.v6beam.part
+*.v6beam.state.json
+*.psk
+*.key
+*.crt
+.DS_Store
